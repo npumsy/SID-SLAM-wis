@@ -1,6 +1,9 @@
 
 #include "../../include/Optimizer/OptimizerCeres.h"
 #include "../../include/trackingFrontEnd.h"
+#include "../../include/SensorFusion.h"
+#include "../../utils/SIDProf.h"
+#include <algorithm>
 
 void IDNav::OptimizerCeres::resetOptimization(){
 #ifdef COUT_COMPLETE_PIPELINE
@@ -12,6 +15,8 @@ void IDNav::OptimizerCeres::resetOptimization(){
     optimizationConverged_depth_photo = false;
     optimizationConverged_depth_reproj = false;
     beginOptimization = false;
+    fixedZeroPoseBlocks.clear();
+    sensorFactorLogged = false;
 }
 
 void IDNav::OptimizerCeres::prepareOptimization(unordered_map<size_t,typeFrame>& keyframesToOptimize_ ,
@@ -24,6 +29,7 @@ void IDNav::OptimizerCeres::prepareOptimization(unordered_map<size_t,typeFrame>&
         cout <<  spaces + "        optimizationMode = "<< optimizationMode_ << RESET_COUT << endl;
         cout <<  spaces + "        # keyframesToOptimize = "<< keyframesToOptimize_.size() << RESET_COUT << endl;
 #endif
+        SIDProf::addGlobal("wo_nkf_window", double(keyframesToOptimize_.size()));
         setInitialState(keyframesToOptimize_  ,optimizationMode_);
         setProjections();
         setFixedKeyframes();
@@ -124,8 +130,12 @@ void IDNav::OptimizerCeres::showCorrelations(){
 
 void IDNav::OptimizerCeres::optimize(int numIt_, double maxTime_){
 
-    if((!optimizationPrepared)||(optimizationConverged)) return;
+    if((!optimizationPrepared)||(optimizationConverged)){
+        SIDProf::addGlobal("wo_early_returns", 0.0);
+        return;
+    }
 
+    SIDProf::ScopedGlobal _spSolve("wo_solve_body");
     beginOptimization = true;
     solverOptions_pose->max_num_iterations = numIt_;
     solverOptions_pose->max_solver_time_in_seconds = maxTime_;
@@ -143,6 +153,8 @@ void IDNav::OptimizerCeres::optimize(int numIt_, double maxTime_){
     optimizationConverged_depth_reproj = true;
 
     ceres::Solve(*solverOptions_pose, &(*problem_pose), &(*summary_pose));
+    SIDProf::addGlobal(summary_pose->termination_type == ceres::CONVERGENCE ? "wo_solve_converged" : "wo_solve_iterlimit", 0.0);
+    SIDProf::addGlobal("wo_iter_sum", double(summary_pose->iterations.size()));
     optimizationConverged_pose = (summary_pose->termination_type ==  ceres::CONVERGENCE);
 
     if(BA_type == "global"){
@@ -249,6 +261,8 @@ void IDNav::OptimizerCeres::updateVariables(){
             }
 
             exp_lie(delta_t, delta_R, v, w);
+            SIDProf::addGlobal("wo_corr_t_sum", delta_t.norm());
+            SIDProf::addGlobal("wo_corr_r_sum", Eigen::AngleAxisd(delta_R).angle()*180.0/3.14159265358979323846);
             Rcw_updated = delta_R * keyframe->pose.Rcw;
             tcw_updated = delta_R * keyframe->pose.tcw + delta_t;
             keyframe->pose.set_T_cw(tcw_updated, Rcw_updated);
@@ -369,11 +383,26 @@ void IDNav::OptimizerCeres::setProjections_hgp(){
     maxNumHgpProjections = 0;
     numHgpMapProjections = 0;
 
+    // Canonical (key-sorted) iteration order: the residual/parameter-block order
+    // fed to Ceres must not depend on unordered_map bucket order, otherwise the
+    // floating-point summation order (and, near convergence, the final pose)
+    // differs between identical runs.
+    auto sortedIds = [](const auto& m) {
+        std::vector<size_t> ids;
+        ids.reserve(m.size());
+        for (const auto& kv : m) ids.push_back(kv.first);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+
     // Get projections between keyframesToOptimize
     vecPt hgp_aux{};
     typeProj_hgp projection_temp{};
-    for (auto& [hostKeyId, hostKey]: keyframesToOptimize) {
-        for (auto& [projKeyId, projKey]: keyframesToOptimize) {
+    const std::vector<size_t> kfIds = sortedIds(keyframesToOptimize);
+    for (size_t hostKeyId: kfIds) {
+        typeFrame& hostKey = keyframesToOptimize.at(hostKeyId);
+        for (size_t projKeyId: kfIds) {
+            typeFrame& projKey = keyframesToOptimize.at(projKeyId);
             if(hostKeyId == projKeyId) continue;
             if(hostKey->keyframes.find(projKeyId) == hostKey->keyframes.end()) continue; // If projKey is not connected to hostKey in the covisibility graph
 
@@ -393,7 +422,8 @@ void IDNav::OptimizerCeres::setProjections_hgp(){
 
     // Get projections between keyframesToOptimize and mapKeyframes
     typeFrame mapKey;
-    for (auto& [projKeyId, projKey]: keyframesToOptimize) {
+    for (size_t projKeyId: kfIds) {
+        typeFrame& projKey = keyframesToOptimize.at(projKeyId);
         unordered_map<size_t,Covisibility> keyframesMap_aux{};
         for (auto& [mapKeyId, cov]: projKey->keyframes){
             if(keyframesToOptimize.find(mapKeyId) == keyframesToOptimize.end()) { // mapKey is not a keyframe to be optimized
@@ -403,7 +433,8 @@ void IDNav::OptimizerCeres::setProjections_hgp(){
         unordered_map<size_t,typeFrame> keyframesMap{};
         IDNav::TrackingFrontEnd::get_N_covisibleKeyframes(keyframesMap, projKey, (*keyframes) , keyframesMap_aux, 2.0,0.5, 10);
 
-        for (auto& [mapKeyId, emptyBool]: keyframesMap) {
+        const std::vector<size_t> mapIds = sortedIds(keyframesMap);
+        for (size_t mapKeyId: mapIds) {
        // for (auto& [mapKeyId, emptyBool]: projKey->keyframes) {
             mapKey = (*keyframes)[mapKeyId];
             if(keyframesToOptimize.find(mapKeyId) == keyframesToOptimize.end()){ // mapKey is not a keyframe to be optimized
@@ -460,11 +491,23 @@ void IDNav::OptimizerCeres::setProjections_features(){
     maxNumFtProjections = 0;
     numFtMapProjections = 0;
 
+    // Canonical (key-sorted) iteration order (see setProjections_hgp).
+    auto sortedIds = [](const auto& m) {
+        std::vector<size_t> ids;
+        ids.reserve(m.size());
+        for (const auto& kv : m) ids.push_back(kv.first);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+
     // Get projections between keyframesToOptimize
     vecFt ft_aux{};
     typeProj_ft projection_temp{};
-    for (auto& [hostKeyId, hostKey]: keyframesToOptimize) {
-        for (auto& [projKeyId, projKey]: keyframesToOptimize) {
+    const std::vector<size_t> kfIds = sortedIds(keyframesToOptimize);
+    for (size_t hostKeyId: kfIds) {
+        typeFrame& hostKey = keyframesToOptimize.at(hostKeyId);
+        for (size_t projKeyId: kfIds) {
+            typeFrame& projKey = keyframesToOptimize.at(projKeyId);
             if(hostKeyId == projKeyId) continue;
             if(hostKey->keyframes.find(projKeyId) == hostKey->keyframes.end()) continue; // If projKey is not connected to hostKey in the covisibility graph
 
@@ -487,7 +530,8 @@ void IDNav::OptimizerCeres::setProjections_features(){
 
     // Get projections between keyframesToOptimize and mapKeyframes
     typeFrame mapKey;
-    for (auto& [projKeyId, projKey]: keyframesToOptimize) {
+    for (size_t projKeyId: kfIds) {
+        typeFrame& projKey = keyframesToOptimize.at(projKeyId);
         unordered_map<size_t,Covisibility> keyframesMap_aux{};
         for (auto& [mapKeyId, cov]: projKey->keyframes){
             if(keyframesToOptimize.find(mapKeyId) == keyframesToOptimize.end()) { // mapKey is not a keyframe to be optimized
@@ -497,7 +541,8 @@ void IDNav::OptimizerCeres::setProjections_features(){
         unordered_map<size_t,typeFrame> keyframesMap{};
         IDNav::TrackingFrontEnd::get_N_covisibleKeyframes(keyframesMap, projKey, (*keyframes) , keyframesMap_aux, 2.0,0.5, 10);
 
-        for (auto& [mapKeyId, emptyBool]: keyframesMap) {
+        const std::vector<size_t> mapIds = sortedIds(keyframesMap);
+        for (size_t mapKeyId: mapIds) {
         //for (auto&[mapKeyId, emptyBool]: projKey->keyframes) {
             mapKey = (*keyframes)[mapKeyId];
             if(keyframesToOptimize.find(mapKeyId) == keyframesToOptimize.end()){ // mapKey is not a keyframe to be optimized
@@ -855,6 +900,156 @@ void IDNav::OptimizerCeres::addResiduals_poseOptimization() {
             problem_pose->AddResidualBlock(cost_function, new ceres::CauchyLoss(tstudentReproj),
                                            deltaPoses[proj->projKeyId]);
         }
+    }
+
+    // C2 sensor factors (local window BA only; global optimizer untouched)
+    if (BA_type == "local") {
+        addSensorFactors();
+    }
+}
+
+void IDNav::OptimizerCeres::addSensorFactors() {
+    SensorFusion& sf = SensorFusion::instance();
+    if (!sf.imuEnabled()) return;
+    if (!problem_pose) return;
+
+    // Chronological keyframe list over the current optimization window
+    std::vector<std::pair<double, std::pair<size_t, typeFrame>>> kfs;
+    kfs.reserve(windowKeyframes.size());
+    for (auto& kv : windowKeyframes) {
+        if (!kv.second) continue;
+        kfs.push_back(std::make_pair(kv.second->grayImgTs, std::make_pair(kv.first, kv.second)));
+    }
+    std::sort(kfs.begin(), kfs.end(),
+              [](const std::pair<double, std::pair<size_t, typeFrame>>& a,
+                 const std::pair<double, std::pair<size_t, typeFrame>>& b) {
+                  return a.first < b.first;
+              });
+
+    // Parameter block accessor: optimized keyframes use deltaPoses; fixed keyframes
+    // (in fixedKeyframes or without a deltaPoses entry) use a stable zero block,
+    // added to the problem and marked constant.
+    auto getPoseBlock = [&](size_t keyId) -> double* {
+        auto it = deltaPoses.find(keyId);
+        if (fixedKeyframes.find(keyId) == fixedKeyframes.end() && it != deltaPoses.end()) {
+            return it->second;
+        }
+        auto fit = fixedZeroPoseBlocks.find(keyId);
+        if (fit == fixedZeroPoseBlocks.end()) {
+            std::array<double, 6> zero{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+            fit = fixedZeroPoseBlocks.insert(std::make_pair(keyId, zero)).first;
+        }
+        double* ptr = fit->second.data();
+        if (!problem_pose->HasParameterBlock(ptr)) {
+            problem_pose->AddParameterBlock(ptr, 6);
+            problem_pose->SetParameterBlockConstant(ptr);
+        }
+        return ptr;
+    };
+
+    // Star heading: anchor the world-yaw offset delta once from the chronologically
+    // earliest keyframe in the window with a valid star measurement.
+    if (sf.starEnabled() && !sf.deltaInitialized()) {
+        for (const auto& tk : kfs) {
+            double psiAbs = 0.0;
+            if (!sf.lookupPsi(tk.first, psiAbs)) continue;
+            const double psi = sf.yawFromRwc(tk.second.second->pose.Rwc);
+            const double delta = wrapAngleLocal(psi - psiAbs);
+            sf.initDelta(delta);
+            std::cout << "[SensorFusion] star world-yaw delta fixed at " << delta
+                      << " (anchor t=" << tk.first << ")" << std::endl;
+            break;
+        }
+    }
+
+    size_t nImu = 0, nWheel = 0, nStar = 0;
+    for (size_t i = 0; i + 1 < kfs.size(); ++i) {
+        const double ti = kfs[i].first;
+        const double tj = kfs[i + 1].first;
+        const double dt = tj - ti;
+        if (dt < 0.05 || dt > 10.0) continue;
+        const size_t keyId_i = kfs[i].second.first;
+        const size_t keyId_j = kfs[i + 1].second.first;
+        const typeFrame& ki = kfs[i].second.second;
+        const typeFrame& kj = kfs[i + 1].second.second;
+        const mat3 Rcw_i = ki->pose.Rcw;
+        const vec3 tcw_i = ki->pose.tcw;
+        const mat3 Rcw_j = kj->pose.Rcw;
+        const vec3 tcw_j = kj->pose.tcw;
+
+        double* block_i = nullptr;
+        double* block_j = nullptr;
+        auto ensureBlocks = [&]() {
+            if (!block_i) block_i = getPoseBlock(keyId_i);
+            if (!block_j) block_j = getPoseBlock(keyId_j);
+        };
+
+        // IMU gyro preintegration rotation factor
+        Eigen::Matrix3d dR;
+        if (sf.imuRotationDelta(ti, tj, dR)) {
+            ensureBlocks();
+            ImuRotCost* f = new ImuRotCost();
+            f->Rcw_i = Rcw_i;
+            f->tcw_i = tcw_i;
+            f->Rcw_j = Rcw_j;
+            f->tcw_j = tcw_j;
+            f->Rcb = sf.Rcb;
+            f->dR = dR;
+            f->sqrtInfo = std::sqrt(sf.imuRotInfo);
+            ceres::CostFunction* cost =
+                new ceres::NumericDiffCostFunction<ImuRotCost, ceres::CENTRAL, 3, 6, 6>(f);
+            problem_pose->AddResidualBlock(cost, new ceres::HuberLoss(sf.imuHuberDelta),
+                                           block_i, block_j);
+            ++nImu;
+        }
+
+        // Wheel path-length factor
+        double len = 0.0;
+        if (sf.wheelEnabled() && sf.pathLength(ti, tj, len)) {
+            ensureBlocks();
+            WheelPathCost* f = new WheelPathCost();
+            f->Rcw_i = Rcw_i;
+            f->tcw_i = tcw_i;
+            f->Rcw_j = Rcw_j;
+            f->tcw_j = tcw_j;
+            f->tcb = sf.tcb;
+            f->length = len;
+            f->sqrtInfo = std::sqrt(sf.wheelInfo);
+            ceres::CostFunction* cost =
+                new ceres::NumericDiffCostFunction<WheelPathCost, ceres::CENTRAL, 1, 6, 6>(f);
+            problem_pose->AddResidualBlock(cost, new ceres::HuberLoss(sf.wheelHuberDelta),
+                                           block_i, block_j);
+            ++nWheel;
+        }
+    }
+
+    // Star absolute cam-optical-axis heading factor (one per keyframe)
+    if (sf.starEnabled() && sf.deltaInitialized()) {
+        for (const auto& tk : kfs) {
+            double psiAbs = 0.0;
+            if (!sf.lookupPsi(tk.first, psiAbs)) continue;
+            const size_t keyId = tk.second.first;
+            const typeFrame& kf = tk.second.second;
+            StarYawCost* f = new StarYawCost();
+            f->Rcw0 = kf->pose.Rcw;
+            f->tcw0 = kf->pose.tcw;
+            f->Rwg = sf.Rwg;
+            f->delta = sf.deltaYaw();
+            f->psiAbs = psiAbs;
+            f->sqrtInfo = std::sqrt(sf.starInfo);
+            ceres::CostFunction* cost =
+                new ceres::NumericDiffCostFunction<StarYawCost, ceres::CENTRAL, 1, 6>(f);
+            problem_pose->AddResidualBlock(cost, new ceres::HuberLoss(sf.starHuberDelta),
+                                           getPoseBlock(keyId));
+            ++nStar;
+        }
+    }
+
+    if (!sensorFactorLogged) {
+        std::cout << "[SensorFusion] local window factors: imu=" << nImu
+                  << " wheel=" << nWheel << " star=" << nStar
+                  << " (kfs=" << kfs.size() << ")" << std::endl;
+        sensorFactorLogged = true;
     }
 }
 

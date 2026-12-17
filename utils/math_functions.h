@@ -259,16 +259,21 @@ namespace IDNav {
                       -v(1),  v(0),    0.0;
     }
     inline void exp_lie(vec3& delta_t, mat3& delta_R, const vec3& v, const vec3& w) {
-
-        /*dataType w0_2{w[0] * w[0]}, w1_2{w[1] * w[1]}, w2_2{w[2] * w[2]};
-
-        dataType theta = sqrt(w0_2 + w1_2 + w2_2);
-        dataType coef1{1.0}, coef2{0.5}, coef3{1.0/6.0};
-
-        if (theta > 0.0001) {
-            coef1 = (sin(theta)) / (theta);
-            coef2 = (1.0 - cos(theta)) / (theta * theta);
-            coef3 = (theta - sin(theta)) / (theta * theta * theta);
+        // Analytic SE(3) exponential. The previous implementation formed a 4x4
+        // twist matrix and called Eigen's matrix .exp() (scaling & squaring), which
+        // dominated every Ceres tracking iteration via updatePose().
+        const dataType w0_2{w[0] * w[0]}, w1_2{w[1] * w[1]}, w2_2{w[2] * w[2]};
+        const dataType theta2 = w0_2 + w1_2 + w2_2;
+        const dataType theta = sqrt(theta2);
+        dataType coef1{1.0}, coef2{0.5}, coef3{1.0 / 6.0};
+        if (theta > 1e-4) {
+            coef1 = sin(theta) / theta;
+            coef2 = (1.0 - cos(theta)) / theta2;
+            coef3 = (theta - sin(theta)) / (theta2 * theta);
+        } else if (theta2 > 1e-12) {
+            coef1 = 1.0 - theta2 / 6.0;
+            coef2 = 0.5 - theta2 / 24.0;
+            coef3 = 1.0 / 6.0 - theta2 / 120.0;
         }
 
         dataType term0, term1, term2;
@@ -317,27 +322,6 @@ namespace IDNav {
         term2 = coef3 * term0;
         delta_t(1) += (-term1 + term2) * v[2];
         delta_t(2) += ( term1 + term2) * v[1];
-
-        cout << "exp_lie" << endl;
-        cout << "t" << endl;
-        cout <<  delta_t.transpose() << endl;
-        cout << "R "<< endl;
-        cout <<  delta_R << endl;*/
-
-        mat4 Texp{};
-        Texp <<  0.0         ,-w(2) , w(1),v(0),
-                w(2) ,     0.0    ,  -w(0),v(1),
-                -w(1) , w(0) ,     0.0    ,v(2),
-                0.0    ,     0.0    ,     0.0   ,    0.0;
-        mat4 T = Texp.exp();
-        delta_t =  T.block<3,1>(0,3);
-        delta_R = T.block<3,3>(0,0);
-        /*cout << "exp_lie" << endl;
-        cout << "t" << endl;
-        cout <<  delta_t.transpose() << endl;
-        cout << "R "<< endl;
-        cout <<  delta_R << endl;
-        wf(".");*/
     }
 
     inline void log_lie(vec3& v, vec3& w, const vec3& t, const mat3& R) {
@@ -389,7 +373,7 @@ namespace IDNav {
         mat4 T{mat4::Identity()};
         T.block<3,3>(0,0) = R;
         T.block<3,1>(0,3) = t;
-        mat4 Texp = T.log();
+        // Was computing Eigen's matrix .log() here and discarding it.
         v = T.block<3,1>(0,3);
         w << T(2,1),T(0,2),T(1,0);
 
@@ -867,6 +851,7 @@ namespace IDNav {
         wf(".");
     }
 
+#ifdef USE_PANGOLIN
     inline void set_openGlMatrix4(pangolin::OpenGlMatrix& T, const mat3& R , const vec3& t){
         T.SetIdentity();
         T(0,0) = R(0,0);
@@ -882,6 +867,7 @@ namespace IDNav {
         T(2,2) = R(2,2);
         T(2,3) = t(2);
     }
+#endif
 
     inline dataType evalSpline( const dataType& t_ , const int& numCoeffs, const vecX& coeffs){
         dataType xp = 0.0;

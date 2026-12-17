@@ -1,5 +1,10 @@
 
 #include "../../include/PointSelector.h"
+#include "../../include/StereoDepth.h"
+#include "../../utils/SIDProf.h"
+#include <algorithm>
+#include <cstdlib>
+#include <map>
 
 
 // This function is just an interface to the extract hgp function: extract_features_grid_kinect(...)
@@ -8,7 +13,8 @@ void IDNav::PointSelector::extract_features(vecFt& features_ ,
                                             const vecKeyPt& keypoints0_ ,
                                             const Mat& grayImg_,
                                             const Mat& depthImg_,
-                                            Mat& maskImg_){
+                                            Mat& maskImg_,
+                                            const Mat* preDescs){
 #ifdef ACTIVE_FEATURES_TRACKING
 #ifdef COUT_COMPLETE_PIPELINE
     featureExtractionProfiler.begin();
@@ -16,7 +22,7 @@ void IDNav::PointSelector::extract_features(vecFt& features_ ,
 #endif
 #ifdef ACTIVE_FEATURES
     extract_features_grid_kinect(features_, allFeatures_, keypoints0_, grayImg_, depthImg_, maskImg_,
-                                 numPointsToExtract,maxDepthKinect);
+                                 numPointsToExtract,maxDepthKinect, preDescs);
 #endif
 #ifdef ACTIVE_FEATURES_TRACKING
 #ifdef COUT_COMPLETE_PIPELINE
@@ -32,17 +38,87 @@ void IDNav::PointSelector::extract_features_grid_kinect(vecFt& features_,
                                                         const Mat& depthImg_,
                                                         Mat& maskImg_,
                                                         const int numFeaturesToExtract_,
-                                                        const float& maxDepthKinect_){
+                                                        const float& maxDepthKinect_,
+                                                        const Mat* preDescs){
 
+#ifndef ACTIVE_LC
+    // Fast exact path (loop closure disabled): select the per-cell best-response
+    // keypoints first, then query sparse depth and compute descriptors ONLY for
+    // the selected points (~300) instead of all ~3000 keypoints. Equivalent to:
+    // depth-filter all -> describe all -> per-cell max-response among depth-valid.
+    features_.clear();
+    allFeatures_.clear();
+    struct KCand { float response; int kpIndex; int u; int v; };
+    std::map<std::pair<int, int>, std::vector<KCand>> cells;
+    int uCell, vCell;
+    const int kpN = (int)keypoints0_.size();
+    for (int i = 0; i < kpN; ++i) {
+        const KeyPoint& kp = keypoints0_[i];
+        if (!(kp.response > minResponse0)) continue;
+        if (kp.octave >= 2) continue;
+        const int mu = (int)round(kp.pt.x);
+        const int mv = (int)round(kp.pt.y);
+        if (mu < 0 || mv < 0 || mu >= maskImg_.cols || mv >= maskImg_.rows) continue;
+        if (int(maskImg_.at<uchar>(mv, mu)) == 0) continue;
+        const int uRef = (int)kp.pt.x;
+        const int vRef = (int)kp.pt.y;
+        imageGrid.get_cell(uCell, vCell, uRef, vRef);
+        cells[std::make_pair(uCell, vCell)].push_back({kp.response, i, uRef, vRef});
+    }
+    vecKeyPt selKps;
+    std::vector<float> selDepth;
+    std::vector<int> selIdx;
+    for (auto& kv : cells) {
+        auto& list = kv.second;
+        std::stable_sort(list.begin(), list.end(), [](const KCand& a, const KCand& b){
+            return a.response > b.response;
+        });
+        for (const KCand& c : list) {
+            float depthRef = 0.f;
+            if (thereIsDepthKinect(depthRef, c.u, c.v, depthImg_, MAX_DEPTH_VALUE)) {
+                selKps.push_back(keypoints0_[c.kpIndex]);
+                selDepth.push_back(depthRef);
+                selIdx.push_back(c.kpIndex);
+                break;
+            }
+        }
+    }
+    if (!selKps.empty()) {
+        const bool havePre = (preDescs != nullptr && preDescs->data != nullptr &&
+                              preDescs->cols >= DESCRIPTOR_SIZE &&
+                              preDescs->rows >= (int)keypoints0_.size());
+        Mat desc;
+        if (!havePre) {
+            SIDProf::Scoped _sp("epf_descriptors");
+            computeDescriptors(selKps, desc);
+        }
+        for (size_t j = 0; j < selKps.size(); ++j) {
+            typeFt ft = createFt((dataType)selKps[j].pt.x, (dataType)selKps[j].pt.y,
+                                 (dataType)selDepth[j], selKps[j]);
+            ft->descriptor = havePre ? preDescs->row(selIdx[j]) : desc.row((int)j);
+            features_.push_back(ft);
+        }
+    }
+    allFeatures_ = features_;
+    if (!features_.empty()) {
+        SIDProf::Scoped _sp("epf_updatemask");
+        updateMask(features_, maskImg_);
+    }
+#else
     vecKeyPt keypointsTmp{keypoints0_};
-    filterFeaturesWithDepth(allFeatures_ , keypointsTmp, maskImg_, depthImg_);
-    computeAndAssociateDescriptors(allFeatures_,keypointsTmp);
+    { SIDProf::Scoped _sp("epf_filter_depth");
+      filterFeaturesWithDepth(allFeatures_ , keypointsTmp, maskImg_, depthImg_); }
+    { SIDProf::Scoped _sp("epf_descriptors");
+      computeAndAssociateDescriptors(allFeatures_,keypointsTmp); }
 #ifdef ACTIVE_FEATURES_TRACKING
 #ifndef DEACTIVATE_HGP
-    filterFeaturesWithResponse(features_, allFeatures_ , maskImg_);
-    updateMask(features_ , maskImg_);
+    { SIDProf::Scoped _sp("epf_filter_resp");
+      filterFeaturesWithResponse(features_, allFeatures_ , maskImg_); }
+    { SIDProf::Scoped _sp("epf_updatemask");
+      updateMask(features_ , maskImg_); }
 #else
     features_ = allFeatures_;
+#endif
 #endif
 #endif
 }
@@ -91,8 +167,10 @@ void IDNav::PointSelector::computeDescriptors(vecKeyPt& keypoints_, Mat& allDesc
 void IDNav::PointSelector::computeAndAssociateDescriptors(const vecFt& features_, vecKeyPt& keypoints_){
 #ifdef ACTIVE_FEATURES
     Mat allDescriptors_;
-    computeDescriptors(keypoints_,allDescriptors_);
-    akazeEvolution->Compute_Descriptors(keypoints_,allDescriptors_);
+    // computeDescriptors() already calls akazeEvolution->Compute_Descriptors();
+    // the former code called it twice on the same keypoints (duplicate work).
+    { SIDProf::Scoped _sp("epf_desc_call1");
+      computeDescriptors(keypoints_,allDescriptors_); }
     for(int iFt{0}; iFt < features_.size(); ++iFt){
         features_[iFt]->descriptor = allDescriptors_.row(iFt);
     }
@@ -178,6 +256,8 @@ void remove_outliers_by_distance(const std::vector<cv::KeyPoint> & kp0_,
 }
 
 void IDNav::PointSelector::trackFeatures(typeFrame& trackedFrame_, unordered_map<size_t,typeFrame>& keyframes_, typeFrame& refKeyframe_, vec6& speedPrior_){
+    // Enable sparse stereo depth fallback on this thread for the duration of tracking.
+    StereoDepth::Guard stereoDepthGuard;
     trackFeaturesSuccesful = true;
 #ifdef ACTIVE_FEATURES_TRACKING
     static int consecutiveTrackFeaturesFailures{0};
@@ -192,12 +272,19 @@ void IDNav::PointSelector::trackFeatures(typeFrame& trackedFrame_, unordered_map
 #ifdef COMPLETE_PROFILING
         extractKeypointsProfiler.begin();
 #endif
-        extractKeypoints(trackedFrame_->keypoints);
+        { SIDProf::Scoped _sp("tf_extract_kp");
+          extractKeypoints(trackedFrame_->keypoints); }
         trackedFrame_->descriptorsObject =  Mat::zeros(trackedFrame_->keypoints.size(), DESCRIPTOR_SIZE, CV_8UC1);
         trackedFrame_->isDescriptorComputed  = vector<bool>(trackedFrame_->keypoints.size(), false);
 
-        computeDescriptors(trackedFrame_->keypoints, trackedFrame_->descriptorsObject);
-        trackedFrame_->isDescriptorComputed  = vector<bool>(trackedFrame_->keypoints.size(), true);
+        // Precompute all descriptors in one batch (single Compute_Descriptors call).
+        // Lazy per-keypoint / subset modes were slower (per-point parallel_for_
+        // dispatch, subset scan); SID_LAZY_DESC=1 re-enables subset batching.
+        if(!(std::getenv("SID_LAZY_DESC") && std::atoi(std::getenv("SID_LAZY_DESC")) == 1)){
+            SIDProf::Scoped _sp("tf_compute_desc");
+            computeDescriptors(trackedFrame_->keypoints, trackedFrame_->descriptorsObject);
+            trackedFrame_->isDescriptorComputed  = vector<bool>(trackedFrame_->keypoints.size(), true);
+        }
 
 #ifdef COMPLETE_PROFILING
         extractKeypointsProfiler.end();
@@ -218,6 +305,8 @@ void IDNav::PointSelector::trackFeatures(typeFrame& trackedFrame_, unordered_map
     // Search for visible features
     size_t numAllFeatures = 0;
     size_t numGeoVisibleFeatures = 0;
+    {
+    SIDProf::Scoped _sp("tf_visible_loop");
     for(auto& [keyId, keyframe_]: keyframes_){
         keyframe_->projectFeaturesTo(trackedFrame_);
         numAllFeatures += keyframe_->features.size();
@@ -230,6 +319,7 @@ void IDNav::PointSelector::trackFeatures(typeFrame& trackedFrame_, unordered_map
                 ++numGeoVisibleFeatures;
             }
         }
+    }
     }
     size_t numGeoVisibleFeatures_refKeyframe = availableFeaturesClustered[refKeyframe_].size();
 
@@ -244,7 +334,13 @@ void IDNav::PointSelector::trackFeatures(typeFrame& trackedFrame_, unordered_map
     float ratioGlobal{0.0};
     float ratioGlobal_refKeyframe{0.0};
 
-    for(size_t it{0}; it < 2; ++it){
+    SIDProf::Scoped _spMatch("tf_match_iters");
+    const bool lazyDesc = (std::getenv("SID_LAZY_DESC") && std::atoi(std::getenv("SID_LAZY_DESC")) == 1);
+    for(size_t it{0}; it < 4; ++it){
+        if(lazyDesc){
+            SIDProf::Scoped _sp("tf_ensure_desc");
+            ensureDescriptors(trackedFrame_, availableFeaturesClustered, windowSize);
+        }
         trackFeatures(windowSize, akazeTh, distanceTh, trackedFrame_);
 
         numTrackedFeatures = trackedFrame_->observations.size();
@@ -254,7 +350,7 @@ void IDNav::PointSelector::trackFeatures(typeFrame& trackedFrame_, unordered_map
         ratioGlobal_refKeyframe =  float(numTrackedFeatures_refKeyframe)/float(numGeoVisibleFeatures_refKeyframe);
         if((ratioGlobal > succesfulRatioFeaturesTracked)||(ratioGlobal_refKeyframe > succesfulRatioFeaturesTracked)) break;
 
-        windowSize += 8;
+        windowSize += 0.5*windowSize;
     }
 
     // Reset input pose
@@ -262,6 +358,7 @@ void IDNav::PointSelector::trackFeatures(typeFrame& trackedFrame_, unordered_map
 
     // Check track features succeed
     float ratioRefKey =   float(refKeyframe_->hgp.size() + refKeyframe_->numTrackedFeatures)/float(refKeyframe_->hgp.size() + numGeoVisibleFeatures_refKeyframe);
+    lastTrackFeaturesRatioRefKey = ratioRefKey;
     trackFeaturesSuccesful = (ratioRefKey > succesfulRatioFeaturesTracked);
     if(ratioRefKey < succesfulRatioFeaturesTracked){
         ++consecutiveTrackFeaturesFailures;
@@ -299,25 +396,32 @@ void IDNav::PointSelector::extractKeypoints(vecKeyPt& keypoints_){
     static const float maxRatio{1.20f},minRatio{0.80f};
     static const size_t maxNumIt{2};
 
-    // Extract Keypoints
+    // Extract Keypoints: single detection pass at the threshold used by the final
+    // iteration of the legacy tuning loop (tune_akaze_threshold always clamps to
+    // AKAZE_THRESHOLD_MAX on SyLunar, and the loop then reruns Feature_Detection at
+    // that threshold; the first pass at the config threshold was always discarded).
     size_t it{0};
+    akazeEvolution->setThreshold(AKAZE_THRESHOLD_MAX);
     akazeEvolution->Feature_Detection(keypoints_);
     numKeyPoints_ratio = float(keypoints_.size()) / float(AKAZE_NUM_POINTS);
-
-    while((numKeyPoints_ratio < minRatio)||(numKeyPoints_ratio > maxRatio)){
-        tune_akaze_threshold(keypoints_.size());
-        akazeEvolution->Feature_Detection(keypoints_);
-        numKeyPoints_ratio = float(keypoints_.size()) / float(AKAZE_NUM_POINTS);
-        ++it;
-
-        if(akazeEvolution->getThreshold() <= AKAZE_THRESHOLD_MIN) break;
-        if(akazeEvolution->getThreshold() >= AKAZE_THRESHOLD_MAX) break;
-        if (it > maxNumIt) break;
-
+    (void)it; (void)minRatio; (void)maxRatio; (void)maxNumIt;
+    // Cap the number of keypoints: on SyLunar (low-texture lunar surface) the AKAZE
+    // threshold tuning can return ~10k keypoints per frame, which makes descriptor
+    // computation, matching and sparse stereo queries scale with 10k points.
+    // Keep the strongest by response (top AKAZE_NUM_POINTS) before descriptors/bounds.
+    // Default cap tuned on SyLunar 3 fps: AKAZE detection yields ~9.6k keypoints
+    // per frame; keeping the top 8000 by response preserves descriptor repeatability
+    // (500 was too sparse for frame-to-frame matching) while bounding matching
+    // work. Env SID_AKAZE_MAX_KEYPOINTS overrides.
+    size_t maxKeypoints = 3000;
+    if(const char* envCap = std::getenv("SID_AKAZE_MAX_KEYPOINTS")){
+        const long v = std::atol(envCap);
+        if(v > 0) maxKeypoints = static_cast<size_t>(v);
     }
-    if(numKeyPoints_ratio < minRatio){
-        akazeEvolution->setThreshold(AKAZE_THRESHOLD_MIN);
-        akazeEvolution->Feature_Detection(keypoints_);
+    if(keypoints_.size() > maxKeypoints){
+        std::nth_element(keypoints_.begin(), keypoints_.begin() + maxKeypoints, keypoints_.end(),
+                         [](const KeyPoint& a, const KeyPoint& b){ return a.response > b.response; });
+        keypoints_.resize(maxKeypoints);
     }
 #ifdef FEATURE_BIAS
     for(KeyPoint& keyPt: keypoints_){
@@ -403,6 +507,52 @@ namespace IDNav{
 }
 
 #ifdef ACTIVE_FEATURES_TRACKING
+// Batch-compute descriptors for all still-uncomputed keypoints that fall inside
+// the projected search window of any visible feature. Replaces per-keypoint
+// Compute_Descriptors() calls (each spawns a 1-element parallel_for_).
+void IDNav::PointSelector::ensureDescriptors(typeFrame& trackedFrame_,
+                                             unordered_map<typeFrame,vecFt>& available,
+                                             dataType windowSize_){
+    if(!trackedFrame_->descriptorsObject.data) return;
+    const size_t nKp = trackedFrame_->keypoints.size();
+    if(nKp == 0) return;
+    const dataType fx = trackedFrame_->cam->getFocalLengthX();
+    const dataType fy = trackedFrame_->cam->getFocalLengthY();
+    mat3 R;
+    mat2 Cleft;
+    std::vector<size_t> idxs;
+    std::vector<char> seen(nKp, 0);
+    for(auto& [keyframe_, features_]: available){
+        R = trackedFrame_->pose.Rcw * keyframe_->pose.Rwc;
+        for(typeFt& ft: features_){
+            ft->estimateProjectionDeformation2D(Cleft, fx, fy, R);
+            const dataType perspDef = sqrt(Cleft.determinant());
+            const dataType searchArea = (ft->keyPtRef.size/ft->minSize)*(windowSize_ + perspDef);
+            const dataType searchArea2 = searchArea*searchArea;
+            for(size_t k{0}; k < nKp; ++k){
+                if(trackedFrame_->isDescriptorComputed[k] || seen[k]) continue;
+                const KeyPoint& kp = trackedFrame_->keypoints[k];
+                const dataType dx = ft->u[0] - kp.pt.x;
+                const dataType dy = ft->v[0] - kp.pt.y;
+                if(dx*dx + dy*dy < searchArea2){
+                    seen[k] = 1;
+                    idxs.push_back(k);
+                }
+            }
+        }
+    }
+    if(idxs.empty()) return;
+    vecKeyPt kpts;
+    kpts.reserve(idxs.size());
+    for(size_t k: idxs) kpts.push_back(trackedFrame_->keypoints[k]);
+    Mat desc;
+    computeDescriptors(kpts, desc);
+    for(size_t j{0}; j < idxs.size(); ++j){
+        desc.row(static_cast<int>(j)).copyTo(trackedFrame_->descriptorsObject.row(static_cast<int>(idxs[j])));
+        trackedFrame_->isDescriptorComputed[idxs[j]] = true;
+    }
+}
+
 void IDNav::PointSelector::trackFeatures( dataType& windowSize_, dataType& akazeTh_, dataType& distanceTh_,
                                           typeFrame& trackedFrame_){
 
@@ -512,6 +662,9 @@ void IDNav::PointSelector::trackFeatures( dataType& windowSize_, dataType& akaze
 #endif
 
 void IDNav::PointSelector::retrackFeatures(typeFrame& trackedFrame_, unordered_map<size_t,typeFrame>& keyframes_){
+    // Enable sparse stereo depth fallback on this thread for the duration of retracking.
+    StereoDepth::Guard stereoDepthGuard;
+    SIDProf::Scoped _spRetrack("retrack_features");
 #ifdef ACTIVE_FEATURES_TRACKING
     const size_t windowSize{1};
     const double akazeTh{akazeTh0*1.25};

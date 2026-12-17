@@ -214,40 +214,29 @@ float compute_k_percentileV2(const cv::Mat& Lx, const cv::Mat& Ly, float perc, c
 
     const int total = modgs.cols;
     const int nbins = histogram.cols;
-
-    CV_DbgAssert(total == (Lx.rows - 2)*(Lx.cols - 2));
+    const int rows = Lx.rows - 2;
+    const int cols = Lx.cols - 2;
+    CV_DbgAssert(total == rows * cols);
     CV_DbgAssert(nbins > 2);
 
     float *modg = modgs.ptr<float>(0);
-    int32_t *hist = histogram.ptr<int32_t>(0);
+    int32_t * __restrict__ hist = histogram.ptr<int32_t>(0);
 
-    for (int i = 1; i < Lx.rows - 1; i++) {
-        const float *lx = Lx.ptr<float>(i) + 1;
-        const float *ly = Ly.ptr<float>(i) + 1;
-        const int cols = Lx.cols - 2;
-
-        for (int j = 0; j < cols; j++)
-            *modg++ = sqrtf(lx[j] * lx[j] + ly[j] * ly[j]);
-    }
-    modg = modgs.ptr<float>(0);
-
-    // Get the maximum
-    float hmax = 0.0f;
-    for (int i = 0; i < total; i++)
-        if (hmax < modg[i])
-            hmax = modg[i];
-
+    // Gradient magnitude (vectorized via OpenCV)
+    cv::Mat magView(rows, cols, CV_32FC1, modg);
+    cv::magnitude(Lx(cv::Rect(1, 1, cols, rows)), Ly(cv::Rect(1, 1, cols, rows)), magView);
+    double hmaxd = 0.0;
+    cv::minMaxLoc(magView, nullptr, &hmaxd);
+    const float hmax = static_cast<float>(hmaxd);
     if (hmax == 0.0f)
         return 0.03f;  // e.g. a blank image
 
-    // Compute the bin numbers: the value range [0, hmax] -> [0, nbins-1]
+    const float scale = static_cast<float>(nbins - 1) / hmax;
+    const float * __restrict__ mg = modg;
+    std::memset(hist, 0, sizeof(int32_t) * nbins);
+    // Single fused scale+histogram pass (mg is not needed after this function).
     for (int i = 0; i < total; i++)
-        modg[i] *= (nbins - 1) / hmax;
-
-    // Count up
-    std::memset(hist, 0, sizeof(int32_t)*nbins);
-    for (int i = 0; i < total; i++)
-        hist[(int)modg[i]]++;
+        hist[static_cast<int>(mg[i] * scale)]++;
 
     // Now find the perc of the histogram percentile
     const int nthreshold = (int)((total - hist[0]) * perc);  // Exclude hist[0] as background
@@ -325,9 +314,9 @@ void nld_step_scalar_one_lane(const cv::Mat& Lt, const cv::Mat& Lf, cv::Mat& Lst
     const int cols = Lt.cols - 2;
     int row = idx;
 
-    const float *lt_a, *lt_c, *lt_b;
-    const float *lf_a, *lf_c, *lf_b;
-    float *dst;
+    const float * __restrict__ lt_a, * __restrict__ lt_c, * __restrict__ lt_b;
+    const float * __restrict__ lf_a, * __restrict__ lf_c, * __restrict__ lf_b;
+    float * __restrict__ dst;
 
     // Process the top row
     if (row == 0) {
@@ -425,6 +414,21 @@ void halfsample_imageV2(const cv::Mat& src, cv::Mat& dst) {
     // Make sure the destination image is of the right size
     CV_Assert(src.cols / 2 == dst.cols);
     CV_Assert(src.rows / 2 == dst.rows);
+    if (src.type() == CV_32FC1 && src.isContinuous() && dst.isContinuous()) {
+        // Exact 2x box average (INTER_AREA for integer 2x downscale), avoids the
+        // OpenCV parallel_for resize path on the small per-frame scale space.
+        const int w = dst.cols, h = dst.rows;
+        const float* base = src.ptr<float>(0);
+        for (int y = 0; y < h; ++y) {
+            const float* __restrict__ r0 = base + (2 * y) * (2 * w);
+            const float* __restrict__ r1 = r0 + 2 * w;
+            float* __restrict__ d = dst.ptr<float>(y);
+            for (int x = 0; x < w; ++x) {
+                d[x] = 0.25f * (r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1]);
+            }
+        }
+        return;
+    }
     resize(src, dst, dst.size(), 0, 0, cv::INTER_AREA);
 }
 

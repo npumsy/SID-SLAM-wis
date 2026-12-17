@@ -2,6 +2,11 @@
 #ifndef TRACKINGFRONTEND_H
 #define TRACKINGFRONTEND_H
 
+#include <atomic>
+#include <map>
+#include <ostream>
+#include <string>
+
 #include "Tracker/Tracker.h"
 #include "MotionEstimator.h"
 #include "PointSelector.h"
@@ -63,6 +68,7 @@ namespace IDNav {
         std::ofstream* information_Log{};
         int numKeyframesCreatedWithInformation{0};
         int numKeyframesCreatedBecauseTrackingLost{0};
+        int numPredictionFallbacks{0};
         bool relocalizationMode{false};
 
         // Profilers
@@ -94,10 +100,34 @@ namespace IDNav {
         int numKeyframesWindowOptimization{10};
         int numKeyframesCreated{0};
 
-        bool newWindowToOptimize{false};
-        bool stopWindowOptimization{false};
-        bool windowOptimizationFinished{true};
-        bool prepareWindowOptimizationInProgress{false};
+        // Window optimization execution mode. Default: synchronous on the tracking
+// thread at each keyframe boundary (SID_ONLINE_WO unset). This removes all
+// tracking-thread/window-thread races (shared keyframe poses, map points) and
+// makes the window BA a deterministic function of the map state. Set
+// SID_ONLINE_WO=1 to restore the background thread (not deterministic).
+        bool sequentialWindowOptimization{true};
+        int windowOptimizationIterations{100};   // fixed cap, SID_WO_ITERS overrides
+
+        // Cross-thread handshake (tracking thread <-> window-optimization thread).
+        // Atomic: plain bools here were a formal data race. Semantics are unchanged:
+        //   newWindowToOptimize  : tracking thread requests a window optimization
+        //   stopWindowOptimization: tracking thread is about to mutate the shared map
+        //   windowOptimizationFinished: window thread is done (map is safe to mutate)
+        std::atomic<bool> newWindowToOptimize{false};
+        std::atomic<bool> stopWindowOptimization{false};
+        std::atomic<bool> windowOptimizationFinished{true};
+        std::atomic<bool> prepareWindowOptimizationInProgress{false};
+
+        // Keyframe trigger statistics (overlap / dist / gap / dt / info), printed by
+        // the runner at shutdown so the sparse-KF policy is verifiable from the log.
+        std::map<std::string,int> keyframeTriggerCounts{};
+        void printKeyframeStats(std::ostream& out_) const {
+            out_ << "[KF-POLICY] triggered=" << numKeyframesWindowOptimizationCreated
+                 << " triggers:";
+            for (const auto& kv : keyframeTriggerCounts) out_ << " " << kv.first << "=" << kv.second;
+            out_ << " | predictionFallbacks=" << numPredictionFallbacks << std::endl;
+        }
+        int numKeyframesWindowOptimizationCreated{0};
 
         // Information Members
         dataType trackingInformationBits{};
@@ -107,6 +137,13 @@ namespace IDNav {
         dataType informationMean{};
         const dataType minInformation{38.0};
         dataType maxInformationLoss{4.0};
+
+        // Optional pre-computed AKAZE keypoints/descriptors injected by the runner's
+        // background AKAZE worker (skips per-frame scale space + detection on the
+        // tracking thread when set).
+        bool hasPrecomputedFeatures{false};
+        vecKeyPt injectedKeypoints{};
+        Mat injectedDescriptors{};
 
         // Robust Image Alignment (Tracker)
         std::unique_ptr<IDNav::Tracker> tracker{};
@@ -147,6 +184,17 @@ namespace IDNav {
         vec6 speed{};
         mat6 speedCovInv{};
 
+        // Constant-velocity initial pose prediction (3 fps large-motion tracking).
+        struct TrackedPoseSnapshot {
+            dataType ts{0};
+            vec3 twc{vec3::Zero()};
+            mat3 Rwc{mat3::Identity()};
+        };
+        TrackedPoseSnapshot lastTrackedPose_{};
+        TrackedPoseSnapshot prevTrackedPose_{};
+        bool hasLastTrackedPose_{false};
+        bool hasPrevTrackedPose_{false};
+
     public: // Public methods
 
         bool loadImage(Mat& grayImg_, dataType& grayImgTs_,
@@ -177,6 +225,13 @@ namespace IDNav {
         void getRelativePoseToReferenceKeyframe();
         bool needNewKeyframe();
         void emergencyTracking();
+        // C2 graceful degradation: accept the IMU/wheel/star-predicted pose and
+        // re-anchor with a keyframe instead of entering emergency tracking.
+        void predictionFallbackTracking();
+        void recordTrackedPose(const typeFrame& frame_);
+        void updateStoredPose(const typeFrame& frame_);
+        void predictTrackedPose();
+        bool validateTrackedPose(const Pose& predictedPose_);
         void getTrackingMap();
         void getKeyframesForTracking();
         void finishTracking();
@@ -215,7 +270,11 @@ namespace IDNav {
 
         // Window Optimization
         void setRelativePoseToReferenceKeyframe();
-
+        // Fixed deterministic local window BA budget (no wall-clock limit, never
+        // truncated by a concurrent keyframe request). Shared by the synchronous
+        // (default) and background (SID_ONLINE_WO=1) execution paths.
+        void runWindowOptimizationSolve();
+        
         // Relocalization
         void addKeyframeToLcd(typeFrame& newKeyframe);
         void triggerLoops();
@@ -244,7 +303,7 @@ namespace IDNav {
             LCD::LCDOptions options;
             options.relative_desc_dist = 0.1;
             options.match_ratio = 0.01;
-            options.visualize_matches = true;
+            options.visualize_matches = false; // headless: no cv::imshow in visual-lcd
             //options.keyframe_selection_strategy = LCD::KFStrategy::KF_RANGE_SEL;
             options.keyframe_selection_strategy = LCD::KFStrategy::KF_NOCOV_SEL;
 

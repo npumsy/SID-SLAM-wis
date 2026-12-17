@@ -409,11 +409,10 @@ void LCDetector<BITSIZE>::worker_process() {
 					cv::putText(display_rgb_res, ss1.str(), cv::Point(20, 35), cv::FONT_HERSHEY_PLAIN, 1, cv::Scalar(0,255,0), 1, false);
 					cv::putText(display_rgb_res, ss2.str(), cv::Point(20, 50), cv::FONT_HERSHEY_PLAIN, 1, cv::Scalar(0,255,0), 1, false);
 					cv::putText(display_rgb_res, ss3.str(), cv::Point(20, 65), cv::FONT_HERSHEY_PLAIN, 1, cv::Scalar(0,255,0), 1, false);
-					cv::imshow("Loop Visualizer", display_rgb_res);
+					// Headless: never open GUI windows (cv::imshow/cv::waitKey removed).
 					if (m_options.write_match_images) {
 						cv::imwrite("/tmp/match_" + std::to_string(query_id) + ".png", display_rgb_res);
 					}
-					cv::waitKey(20);
 				}
 			} // end queue loop
 		} // end locked scope
@@ -1039,8 +1038,7 @@ bool LCDetector<BITSIZE>::validateMatch(const size_t& id0, const size_t& id1, LC
         ss << "/tmp/" << id0 << "_" << id1 << ".png";
         cv::imwrite(ss.str(), display_rgb_res);
 
-		cv::imshow("Loop Validation Visualizer", display_rgb_res);
-		cv::waitKey(20);
+		// Headless: never open GUI windows (cv::imshow/cv::waitKey removed).
 	}
 
 	return accept;

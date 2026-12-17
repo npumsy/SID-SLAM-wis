@@ -1,5 +1,18 @@
 
 #include "../../include/trackingFrontEnd.h"
+#include "../../include/SensorFusion.h"
+#include "../../utils/SIDProf.h"
+#include <cmath>
+#include <cstdlib>
+
+namespace {
+double wrapAnglePredict(double a) {
+    const double pi = 3.14159265358979323846;
+    while (a > pi) a -= 2.0 * pi;
+    while (a < -pi) a += 2.0 * pi;
+    return a;
+}
+} // namespace
 
 bool IDNav::TrackingFrontEnd::loadImage(Mat& rgbImg_, dataType& grayImgTs_,
                                         Mat& depthImage_, dataType& validDepth_,
@@ -10,22 +23,42 @@ bool IDNav::TrackingFrontEnd::loadImage(Mat& rgbImg_, dataType& grayImgTs_,
 #endif
     processImageProfiler.begin();
     Mat grayImg_;
-    bool loadImageSucceed =  trackedFrame->loadImage(rgbImg_, grayImg_ , grayImgTs_, depthImage_,  validDepth_, id_, maskImg_);
+    bool loadImageSucceed;
+    {
+    SIDProf::Scoped _sp("ld_frame");
+    loadImageSucceed =  trackedFrame->loadImage(rgbImg_, grayImg_ , grayImgTs_, depthImage_,  validDepth_, id_, maskImg_);
+    }
 
-    // Create Akaze Non Linear Space
+    // Precomputed features injected by runner pipeline: adopt keypoints/descriptors
+    // and skip creating the AKAZE nonlinear scale space on the tracking thread.
+    bool usedInjected = false;
 #ifdef ACTIVE_FEATURES
-    Mat grayImgCV32;
-    grayImg_.convertTo(grayImgCV32,CV_32F,1.0/255.0,0);
-    pointSelector->akazeEvolution->Create_Nonlinear_Scale_Space(grayImgCV32);
+    if(hasPrecomputedFeatures){
+        trackedFrame->keypoints = std::move(injectedKeypoints);
+        trackedFrame->descriptorsObject = injectedDescriptors;
+        trackedFrame->isDescriptorComputed.assign(trackedFrame->keypoints.size(), true);
+        injectedKeypoints.clear();
+        injectedDescriptors.release();
+        hasPrecomputedFeatures = false;
+        usedInjected = true;
+    }
+    if(!usedInjected){
+    SIDProf::Scoped _sp("ld_akaze_space");
+    // Create_Nonlinear_Scale_Space converts 8U input directly into evolution_[0].Lt.
+    pointSelector->akazeEvolution->Create_Nonlinear_Scale_Space(grayImg_);
+    }
 #endif
 
     // Create Resolution Pyramid
+    {
+    SIDProf::Scoped _sp("ld_pyr");
     trackedFrame->grayImgG.clear();
     Mat Mat_gray_temporal;
     for(size_t iPyr{0}; iPyr < trackedFrame->cam->getNumPyrLevelsUsed(); ++iPyr){
         resize(grayImg_, Mat_gray_temporal, Size(trackedFrame->cam->get_w(iPyr),trackedFrame->cam->get_h(iPyr)));
         trackedFrame->grayImgG.push_back(Mat_gray_temporal.clone());
 
+    }
     }
 
     processImageProfiler.end();
@@ -34,7 +67,9 @@ bool IDNav::TrackingFrontEnd::loadImage(Mat& rgbImg_, dataType& grayImgTs_,
 }
 
 bool IDNav::TrackingFrontEnd::initFrontEnd(){
-   pointSelector->extractKeypoints(trackedFrame->keypoints);
+   if(trackedFrame->keypoints.empty()){
+       pointSelector->extractKeypoints(trackedFrame->keypoints);
+   }
    if(!addKeyframe(trackedFrame)){
        return false;
    }
@@ -109,7 +144,7 @@ void IDNav::TrackingFrontEnd::addKeyframeToWindow(typeFrame& newKeyframe_){
 
     keyframesToOptimize.clear();
     IDNav::TrackingFrontEnd::get_N_covisibleKeyframes_toOptimize(
-            keyframesToOptimize, newKeyframe_, 0.5,0.5, numKeyframesWindowOptimization);
+            keyframesToOptimize, newKeyframe_, maxKeyframeDistance, minVisiblePointsRatio, numKeyframesWindowOptimization);
 
     for(auto [keyId_i,keyframe_i]: keyframesToOptimize){
         for(auto [keyId_j,keyframe_j]: keyframesToOptimize){
@@ -288,7 +323,9 @@ void IDNav::TrackingFrontEnd::setRelativePoseToReferenceKeyframe(){
             Rwc = Rrel_previousFrame_refKeyframe*refKeyframe->pose.Rwc;
             twc = Rrel_previousFrame_refKeyframe*refKeyframe->pose.twc + trel_previousFrame_refKeyframe;
             previousFrame->pose.set_T_wc(twc, Rwc);
+            updateStoredPose(previousFrame);
         }
+        updateStoredPose(trackedFrame);
     }
 }
 
@@ -301,8 +338,18 @@ void IDNav::TrackingFrontEnd::getKeyframesForTracking(){
 #endif
 
     int numKeyframesForTracking = 5;//2 + float(pointSelector->numPointsToExtract)/float(pointSelector->numPointsToSelectWithInformation);
+    // The sparse-KF policy places keyframes up to ~3 m (and up to 10 frames)
+    // apart; with the old 2.0 m covisibility radius the newest keyframes were
+    // rejected here, leaving tracking with a stale reference and causing periodic
+    // "Very few inliers" failures / emergency keyframes. Use a radius that spans
+    // the keyframe spacing (default 5 m, SID_TRK_KF_DIST overrides).
+    static const double trackingKfDist = [](){
+        const char* e = std::getenv("SID_TRK_KF_DIST");
+        const double v = e ? std::atof(e) : 5.0;
+        return (v > 0.0) ? v : 5.0;
+    }();
     get_N_covisibleKeyframes(keyframesForTracking,refKeyframe_hc,trackedFrame,keyframesLocalWindow,
-                             refKeyframe_hc->keyframes,2.0,0.1, numKeyframesForTracking);
+                             refKeyframe_hc->keyframes,trackingKfDist,0.1, numKeyframesForTracking);
 
 #ifdef COMPLETE_PROFILING
     getKeyframesForTrackingProfiler.end();
@@ -368,6 +415,190 @@ void IDNav::TrackingFrontEnd::bufferFrame(){
     //previousFrame.reset(new Frame{trackedFrame});
 }
 
+void IDNav::TrackingFrontEnd::recordTrackedPose(const typeFrame& frame_){
+    if(!frame_) return;
+    const dataType ts = frame_->grayImgTs;
+    if(hasLastTrackedPose_ && std::abs(ts - lastTrackedPose_.ts) < 1e-6){
+        lastTrackedPose_.twc = frame_->pose.twc;
+        lastTrackedPose_.Rwc = frame_->pose.Rwc;
+        return;
+    }
+    if(hasLastTrackedPose_){
+        prevTrackedPose_ = lastTrackedPose_;
+        hasPrevTrackedPose_ = true;
+    }
+    lastTrackedPose_.ts = ts;
+    lastTrackedPose_.twc = frame_->pose.twc;
+    lastTrackedPose_.Rwc = frame_->pose.Rwc;
+    hasLastTrackedPose_ = true;
+}
+
+void IDNav::TrackingFrontEnd::updateStoredPose(const typeFrame& frame_){
+    if(!frame_ || !hasLastTrackedPose_) return;
+    const dataType ts = frame_->grayImgTs;
+    if(std::abs(ts - lastTrackedPose_.ts) < 1e-6){
+        lastTrackedPose_.twc = frame_->pose.twc;
+        lastTrackedPose_.Rwc = frame_->pose.Rwc;
+    }
+    if(hasPrevTrackedPose_ && std::abs(ts - prevTrackedPose_.ts) < 1e-6){
+        prevTrackedPose_.twc = frame_->pose.twc;
+        prevTrackedPose_.Rwc = frame_->pose.Rwc;
+    }
+}
+
+void IDNav::TrackingFrontEnd::predictTrackedPose(){
+    if(std::getenv("SID_NO_PREDICT")) return;
+    if(!hasLastTrackedPose_ || !trackedFrame) return;
+    const dataType tsCur = trackedFrame->grayImgTs;
+    if(std::abs(tsCur - lastTrackedPose_.ts) < 1e-6) return;
+    const dataType dtCur = tsCur - lastTrackedPose_.ts;
+    // The base pose is trackedFrame->pose (previous frame pose, kept consistent with
+    // the optimized keyframe world frame by setRelativePoseToReferenceKeyframe()).
+    const vec3 base_t = trackedFrame->pose.twc;
+    const mat3 base_R = trackedFrame->pose.Rwc;
+    const double t0 = lastTrackedPose_.ts;
+    const double t1 = tsCur;
+    vec3 twcPred = base_t;
+    mat3 RwcPred = base_R;
+    bool predicted = false;
+
+    // 6-DoF sensor odometry prior: IMU gyro preintegrated rotation (body frame) +
+    // wheel path length along body forward x + optional star absolute heading.
+    // T_wc_new = T_wc_prev * (camera-body extrinsics + sensor delta); full model
+    // matches the C2 window factors in OptimizerCeres.
+    SensorFusion& sf = SensorFusion::instance();
+    if (sf.imuEnabled() && dtCur > 0.0 && dtCur < 3.0 && !std::getenv("SID_PRED_VISUAL")) {
+        Eigen::Matrix3d dR;
+        if (sf.imuRotationDelta(t0, t1, dR)) {
+            RwcPred = base_R * sf.Rcb * dR * sf.Rbc;
+            if (sf.starEnabled()) {
+                double psiAbs0 = 0.0;
+                if (!sf.deltaInitialized() && sf.lookupPsi(t0, psiAbs0)) {
+                    const double delta = wrapAnglePredict(sf.yawFromRwc(base_R) - psiAbs0);
+                    sf.initDelta(delta);
+                    std::cout << "[SensorFusion] star world-yaw delta anchored by frontend at "
+                              << delta << " (anchor t=" << t0 << ")" << std::endl;
+                }
+                double psiAbs1 = 0.0;
+                if (sf.deltaInitialized() && sf.lookupPsi(t1, psiAbs1)) {
+                    const double target = psiAbs1 + sf.deltaYaw();
+                    const double dpsi = wrapAnglePredict(target - sf.yawFromRwc(RwcPred));
+                    Eigen::Matrix3d Rz = Eigen::AngleAxisd(dpsi, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+                    RwcPred = sf.Rwg.transpose() * Rz * sf.Rwg * RwcPred;
+                }
+            }
+            double len = 0.0;
+            if (sf.wheelEnabled() && sf.pathLength(t0, t1, len)) {
+                const Eigen::Vector3d p_wb0 = base_t + base_R * sf.tcb;
+                const Eigen::Matrix3d Rwb0 = base_R * sf.Rcb;
+                const Eigen::Matrix3d Rwb1 = RwcPred * sf.Rcb;
+                const Eigen::Matrix3d Rrel = Rwb0.transpose() * Rwb1;
+                Eigen::AngleAxisd aa(Rrel);
+                const Eigen::Matrix3d dRmid =
+                    Eigen::AngleAxisd(0.5 * aa.angle(), aa.axis()).toRotationMatrix();
+                const Eigen::Matrix3d RwbMid = Rwb0 * dRmid;
+                const Eigen::Vector3d p_wb1 = p_wb0 + RwbMid * Eigen::Vector3d(len, 0.0, 0.0);
+                twcPred = p_wb1 - RwcPred * sf.tcb;
+                predicted = true;
+            } else if (hasPrevTrackedPose_) {
+                // No wheel sample for this interval: keep IMU/star rotation and
+                // fall back to visual constant-velocity translation.
+                const dataType dtHist = lastTrackedPose_.ts - prevTrackedPose_.ts;
+                if ((dtHist > 0.05) && (dtHist < 1.0)) {
+                    const vec3 vBody = prevTrackedPose_.Rwc.transpose()
+                                     * (lastTrackedPose_.twc - prevTrackedPose_.twc) / dtHist;
+                    twcPred = base_t + base_R * vBody * dtCur;
+                }
+                predicted = true;
+            } else {
+                predicted = true;
+            }
+        }
+    }
+
+    if (!predicted && hasPrevTrackedPose_) {
+        const dataType dtHist = lastTrackedPose_.ts - prevTrackedPose_.ts;
+        // Only extrapolate on large-interval (e.g. 3 fps, dt~0.33 s) sequences and
+        // clamp: skip prediction if either interval is outside [0.05, 1.0] s.
+        if((dtHist > 0.05)&&(dtHist < 1.0)&&(dtCur > 0.05)&&(dtCur < 1.0)){
+            // Camera-frame invariant constant-velocity deltas (robust to keyframe
+            // world-frame adjustments from window BA).
+            const vec3 vBody = prevTrackedPose_.Rwc.transpose()
+                             * (lastTrackedPose_.twc - prevTrackedPose_.twc) / dtHist;
+            const mat3 dRBody = prevTrackedPose_.Rwc.transpose() * lastTrackedPose_.Rwc;
+            const dataType scale = dtCur/dtHist;
+            Eigen::AngleAxisd aa(dRBody);
+            const mat3 Rstep = Eigen::AngleAxisd(aa.angle()*scale, aa.axis()).toRotationMatrix();
+            RwcPred = base_R * Rstep;
+            twcPred = base_t + base_R * vBody * dtCur;
+        }
+    }
+    trackedFrame->pose.set_T_wc(twcPred, RwcPred);
+    trackedFrame->pose.ts = tsCur;
+}
+
+bool IDNav::TrackingFrontEnd::validateTrackedPose(const Pose& predictedPose_){
+    if(!trackedFrame) return false;
+    const Pose& p = trackedFrame->pose;
+    const double tsCur = trackedFrame->grayImgTs;
+    if(hasLastTrackedPose_){
+        const double dt = tsCur - lastTrackedPose_.ts;
+        if((dt > 0.02)&&(dt < 3.0)){
+            const double dist = (p.twc - lastTrackedPose_.twc).norm();
+            const mat3 dRrel = lastTrackedPose_.Rwc.transpose() * p.Rwc;
+            const double ang = Eigen::AngleAxisd(dRrel).angle();
+            // Kinematic sanity: vehicle speed <= ~3 m/s; 3 fps -> ~1.5 m max step.
+            const double maxStep = std::max(1.0, 3.0*dt) + 0.5;
+            if((dist > maxStep)||(ang > 0.7)){
+                std::cout << LIGTH_RED_COUT << "    [TrackingFrontend] pose rejected (kinematic): step="
+                          << dist << " m rot=" << ang << " rad dt=" << dt << RESET_COUT << std::endl;
+                return false;
+            }
+            SensorFusion& sf = SensorFusion::instance();
+            if(sf.imuEnabled()){
+                Eigen::Matrix3d dR;
+                if(sf.imuRotationDelta(lastTrackedPose_.ts, tsCur, dR)){
+                    const mat3 Rwb_prev = lastTrackedPose_.Rwc * sf.Rcb;
+                    const mat3 Rwb_pred = Rwb_prev * dR;
+                    const mat3 Rwb_cur = p.Rwc * sf.Rcb;
+                    const double eImu = Eigen::AngleAxisd(Rwb_pred.transpose()*Rwb_cur).angle();
+                    if(eImu > 0.5){
+                        std::cout << LIGTH_RED_COUT << "    [TrackingFrontend] pose rejected (IMU): err="
+                                  << eImu << " rad" << RESET_COUT << std::endl;
+                        return false;
+                    }
+                }
+            }
+            if(sf.wheelEnabled()){
+                double len = 0.0;
+                if(sf.pathLength(lastTrackedPose_.ts, tsCur, len)){
+                    const vec3 pwb_prev = lastTrackedPose_.twc + lastTrackedPose_.Rwc * sf.tcb;
+                    const vec3 pwb_cur = p.twc + p.Rwc * sf.tcb;
+                    const double distBody = (pwb_cur - pwb_prev).norm();
+                    const double tol = std::max(0.5, len + 0.3);
+                    if(std::abs(distBody - len) > tol){
+                        std::cout << LIGTH_RED_COUT << "    [TrackingFrontend] pose rejected (wheel): d="
+                                  << distBody << " m wheel=" << len << " m" << RESET_COUT << std::endl;
+                        return false;
+                    }
+                }
+            }
+            if(sf.starEnabled() && sf.deltaInitialized()){
+                double psiAbs = 0.0;
+                if(sf.lookupPsi(tsCur, psiAbs)){
+                    const double eStar = wrapAnglePredict(sf.yawFromRwc(p.Rwc) - sf.deltaYaw() - psiAbs);
+                    if(std::fabs(eStar) > 0.5){
+                        std::cout << LIGTH_RED_COUT << "    [TrackingFrontend] pose rejected (star): err="
+                                  << eStar << " rad" << RESET_COUT << std::endl;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
 void IDNav::TrackingFrontEnd::finishAddKeyframe(std::shared_ptr<IDNav::Frame>& newKeyframe){
     previousFrame = nullptr;
     Rrel_previousFrame_refKeyframe = mat3::Identity();
@@ -397,6 +628,7 @@ void IDNav::TrackingFrontEnd::finishAddKeyframe(std::shared_ptr<IDNav::Frame>& n
         trajectory.insert({newKeyframe->frameId, make_shared<RelativePose>(newKeyframe,newKeyframe)});
     }
 
+    recordTrackedPose(newKeyframe);
     addKeyframeProfiler.end();
 }
 
@@ -455,6 +687,7 @@ void IDNav::TrackingFrontEnd::trackingSucceed(){
 #endif
 
     saveFrameInTrajectory();
+    recordTrackedPose(trackedFrame);
     computeOpticalFlow();
     bufferFrame();
     ++numTrackedFrames;
@@ -690,8 +923,10 @@ void IDNav::TrackingFrontEnd::performRelocalization(){
 void IDNav::TrackingFrontEnd::setKeyframeCovisibility(const dataType& maxKeyframeDistance_ , const dataType& minVisiblePointsRatio_){
     maxKeyframeDistance = maxKeyframeDistance_;
     minVisiblePointsRatio = minVisiblePointsRatio_;
-    if(maxKeyframeDistance > 2.0)
-        maxKeyframeDistance = 2.0;
+    // Sparse keyframes are up to ~3 m apart (and up to 10 frames), so the
+    // covisibility-graph radius must be allowed to exceed the old 2.0 m cap.
+    if(maxKeyframeDistance > 6.0)
+        maxKeyframeDistance = 6.0;
     if(maxKeyframeDistance < 0.1)
         maxKeyframeDistance = 0.1;
     if(minVisiblePointsRatio > 1.0)

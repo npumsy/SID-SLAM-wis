@@ -14,10 +14,14 @@ bool IDNav::Frame::loadImage(Mat& rgbImg_, Mat& grayImg_, dataType& grayImgTs_,
     depthImg = depthImage_;
     maskImg = maskImg_;
 
-    cvtColor(rgbImg_,grayImg_,cv::COLOR_RGB2GRAY);
-    grayImgDist = grayImg_.clone();
+    if(rgbImg_.channels() == 3){
+        cvtColor(rgbImg_,grayImg_,cv::COLOR_RGB2GRAY);
+    }else{
+        grayImg_ = rgbImg_;
+    }
+    grayImgDist = grayImg_;
     cam->readAndUndistortImage(grayImg_);
-    Mat_gray_clone = grayImg_.clone();
+    Mat_gray_clone = grayImg_;
 
     return true;
 }

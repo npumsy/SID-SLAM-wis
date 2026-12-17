@@ -3,13 +3,34 @@
 #define IDNAV_CERESTRACKER_H
 
 #include "../Frame.h"
+#include "../SensorFactors.h"
 
 namespace IDNav{
+    // Sensor prior for per-frame pose refinement (front-end joint tracking, C1/C2).
+    struct TrackerSensorPrior {
+        bool hasImu{false};
+        Eigen::Matrix3d Rwb_ref{Eigen::Matrix3d::Identity()};
+        Eigen::Matrix3d Rcb{Eigen::Matrix3d::Identity()};
+        Eigen::Matrix3d dR{Eigen::Matrix3d::Identity()};
+        bool hasWheel{false};
+        Eigen::Vector3d pwb_ref{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d tcb{Eigen::Vector3d::Zero()};
+        double wheelLength{0.0};
+        bool hasStar{false};
+        Eigen::Matrix3d Rwg{Eigen::Matrix3d::Identity()};
+        double starDelta{0.0};
+        double psiAbs{0.0};
+        double imuInfo{200.0}, imuHuber{0.15};
+        double wheelInfo{100.0}, wheelHuber{0.5};
+        double starInfo{800.0}, starHuber{0.25};
+    };
+
     class CeresTracker {
 
     public:
         void estimatePoseCoarse(vecPt& hgpForTracking_, vecFt& featuresForTracking_, typeFrame& trackedFrame_, dataType poseGuess_ [6]) const;
-        void estimatePose(vecPt& hgpForTracking_, vecFt& featuresForTracking_, typeFrame& trackedFrame_, dataType updatePose_ [6]) const;
+        void estimatePose(vecPt& hgpForTracking_, vecFt& featuresForTracking_, typeFrame& trackedFrame_, dataType updatePose_ [6],
+                          const TrackerSensorPrior* sensorPrior_ = nullptr) const;
         void estimatePhotoParameters(vecPt& hgpForTracking_, typeFrame& trackedFrame_, dataType& photoScalar_,dataType& photoBias_) const ;
 
     public:
@@ -112,6 +133,48 @@ namespace IDNav{
         // Jaobians and Residuals
         ////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+        // Inlined patch projection + bilinear sampling (bit-identical arithmetic to
+        // Pose::XYZ_2_xynlambda + cam->xyn_2_uv + Frame::extract_I_and_G_pixel_BilinInt,
+        // but without per-patch virtual calls / Mat::at overhead).
+        static inline void projectPatchesFast(const typeFrame& tf, const typePt& pt,
+                                              const dataType fx, const dataType fy,
+                                              const dataType cx, const dataType cy) {
+            const mat3 &Rcw = tf->pose.Rcw;
+            const vec3 &tcw = tf->pose.tcw;
+            for (int iPatch = 0; iPatch < (int)pt->ptSize; ++iPatch) {
+                const dataType X = pt->X[iPatch], Y = pt->Y[iPatch], Z = pt->Z[iPatch];
+                const dataType xc = X*Rcw(0,0) + Y*Rcw(0,1) + Z*Rcw(0,2) + tcw(0);
+                const dataType yc = X*Rcw(1,0) + Y*Rcw(1,1) + Z*Rcw(1,2) + tcw(1);
+                pt->lambda[iPatch] = 1.0/(X*Rcw(2,0) + Y*Rcw(2,1) + Z*Rcw(2,2) + tcw(2));
+                pt->xn[iPatch] = xc*pt->lambda[iPatch];
+                pt->yn[iPatch] = yc*pt->lambda[iPatch];
+                pt->u[iPatch] = fx*pt->xn[iPatch] + cx;
+                pt->v[iPatch] = fy*pt->yn[iPatch] + cy;
+            }
+        }
+        static inline void extractPatchFast(const cv::Mat& img, const typePt& pt, const int iPatch) {
+            dataType &I = pt->I[iPatch];
+            dataType &Gu = pt->Gu[iPatch];
+            dataType &Gv = pt->Gv[iPatch];
+            const dataType u = pt->u[iPatch];
+            const dataType v = pt->v[iPatch];
+            const int up = int(u), vp = int(v);
+            if (up >= 0 && vp >= 0 && up < img.cols - 1 && vp < img.rows - 1) {
+                const uchar* r0 = img.ptr<uchar>(vp);
+                const uchar* r1 = img.ptr<uchar>(vp + 1);
+                const dataType inc_u = u - up, inc_v = v - vp;
+                const dataType I11 = r0[up];
+                const dataType I12 = r0[up + 1];
+                const dataType I21 = r1[up];
+                const dataType I22 = r1[up + 1];
+                I = (I11 * (1 - inc_v) + I21 * inc_v) * (1 - inc_u) + (I12 * (1 - inc_v) + I22 * inc_v) * inc_u;
+                Gu = (I22 - I21) * inc_v + (I12 - I11) * (1 - inc_v);
+                Gv = (I22 - I12) * inc_u + (I21 - I11) * (1 - inc_u);
+            } else {
+                Gu = 0.0; Gv = 0.0;
+            }
+        }
+
         static void photoResidual(dataType* residuals_, const typeFrame& trackedFrame_,
                                          const typePt& pt_, const int& iPatch_){
             residuals_[iPatch_] = (
@@ -171,10 +234,15 @@ namespace IDNav{
                                   dataType **jacobians) const {
 
                 // Project point into the frame
-                trackedFrame->XYZ_2_uv(pt);
-                for(int iPatch{}; iPatch < pt->ptSize; ++iPatch) {
-                    trackedFrame->extract_I_and_G_pixel_BilinInt(pt->I[iPatch], pt->Gu[iPatch], pt->Gv[iPatch],
-                                                                 pt->u[iPatch], pt->v[iPatch]);
+                const int iPyr = trackedFrame->cam->getPyrLevel();
+                const cv::Mat& img = trackedFrame->grayImgG[iPyr];
+                const dataType fx = trackedFrame->cam->getFocalLengthX();
+                const dataType fy = trackedFrame->cam->getFocalLengthY();
+                const dataType cx = trackedFrame->cam->getCentrePointX();
+                const dataType cy = trackedFrame->cam->getCentrePointY();
+                projectPatchesFast(trackedFrame, pt, fx, fy, cx, cy);
+                for(int iPatch{}; iPatch < (int)pt->ptSize; ++iPatch) {
+                    extractPatchFast(img, pt, iPatch);
                     photoResidual(residuals, trackedFrame, pt, iPatch);
                 }
 
@@ -215,10 +283,15 @@ namespace IDNav{
                                   dataType **jacobians) const {
 
                 // Project point into the frame
-                trackedFrame->XYZ_2_uv(pt);
-                for(int iPatch{}; iPatch < pt->ptSize; ++iPatch) {
-                    trackedFrame->extract_I_and_G_pixel_BilinInt(pt->I[iPatch], pt->Gu[iPatch], pt->Gv[iPatch],
-                                                                 pt->u[iPatch], pt->v[iPatch]);
+                const int iPyr = trackedFrame->cam->getPyrLevel();
+                const cv::Mat& img = trackedFrame->grayImgG[iPyr];
+                const dataType fx = trackedFrame->cam->getFocalLengthX();
+                const dataType fy = trackedFrame->cam->getFocalLengthY();
+                const dataType cx = trackedFrame->cam->getCentrePointX();
+                const dataType cy = trackedFrame->cam->getCentrePointY();
+                projectPatchesFast(trackedFrame, pt, fx, fy, cx, cy);
+                for(int iPatch{}; iPatch < (int)pt->ptSize; ++iPatch) {
+                    extractPatchFast(img, pt, iPatch);
                     photoResidual(residuals, trackedFrame, pt, iPatch);
                 }
 

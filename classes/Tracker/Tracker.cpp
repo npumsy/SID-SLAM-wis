@@ -4,25 +4,46 @@
 
 #include "../../include/Tracker/Tracker.h"
 #include "../../utils/informationFunctions.h"
+#include "../../include/SensorFusion.h"
+#include "../../utils/SIDProf.h"
 
 void IDNav::Tracker::trackFrame(typeFrame& trackedFrame_, unordered_map<size_t,typeFrame>& keyframes_, typeFrame& refKeyframe_,
                             const Pose& pose0_ , const vec6& speed_, const mat6& speedCovInv_){
     try {
 
         trackFrameProfiler.begin();
-        setInitialState(trackedFrame_, keyframes_ , refKeyframe_, pose0_, speed_, speedCovInv_);
-        tracking_ceres(1e-3, 3);
+        { SIDProf::Scoped _sp("ceres_init");
+          setInitialState(trackedFrame_, keyframes_ , refKeyframe_, pose0_, speed_, speedCovInv_); }
+        { SIDProf::Scoped _sp("ceres_coarse");
+          tracking_ceres(1e-3, 3); }
 
-        setRefineState();
+        { SIDProf::Scoped _sp("ceres_setrefine");
+          setRefineState(); }
         for(int it{0}; it < 2; ++it){
-            correctCovariancesFromResiduals()->eraseOutliers();
-            refine_tracking_ceres(1e-2,1000);
+            { SIDProf::Scoped _sp("ceres_cov_erase");
+              correctCovariancesFromResiduals()->eraseOutliers(); }
+            { SIDProf::Scoped _sp("ceres_refine");
+              refine_tracking_ceres(1e-2,1000); }
         }
-        correctCovariancesFromResiduals()->eraseOutliers();
+        { SIDProf::Scoped _sp("ceres_cov_erase");
+          correctCovariancesFromResiduals()->eraseOutliers(); }
 
-        checkTrackingSucceed();
-
-        finishOptimization();
+        { SIDProf::Scoped _sp("ceres_check_finish");
+          if(!checkTrackingSucceed()){
+              // Quality rejection (low inlier ratio / high photometric error) is a
+              // normal outcome under sparse keyframes, not an exception: the
+              // frontend routes it to the sensor-prediction fallback.
+              std::cout << LIGTH_RED_COUT << "    [Tracker] quality rejection (handled):"
+                        << " inliers " << numHgpInliers_refKey + numFtInliers_refKey
+                        << "/" << numHgpAvailable_refKey + numFtAvailable_refKey
+                        << " ratio=" << inliersRatio << " < " << minInliersRatio
+                        << RESET_COUT << std::endl;
+              finishOptimization();
+              resetOptimization();
+              trackFrameProfiler.end();
+              return;
+          }
+          finishOptimization(); }
 
         trackingSucceed = true;
         trackFrameProfiler.end();
@@ -88,6 +109,50 @@ void IDNav::Tracker::setInitialState(typeFrame& trackedFrame_, unordered_map<siz
 
     // Set tracking state
     trackingSucceed = false;
+
+    // Front-end joint tracking: build sensor prior against the reference keyframe.
+    buildSensorPrior();
+}
+
+void IDNav::Tracker::buildSensorPrior(){
+    sensorPrior_ = TrackerSensorPrior();
+    SensorFusion& sf = SensorFusion::instance();
+    if(!sf.imuEnabled()) return;
+    if(!trackedFrame || !refKeyframe) return;
+    const double tRef = refKeyframe->grayImgTs;
+    const double tCur = trackedFrame->grayImgTs;
+    if(!(tCur > tRef)) return;
+    const double dt = tCur - tRef;
+    if(dt < 0.05 || dt > 10.0) return;
+    const Pose& refPose = refKeyframe->pose;
+
+    Eigen::Matrix3d dR;
+    if(sf.imuRotationDelta(tRef, tCur, dR)){
+        sensorPrior_.hasImu = true;
+        sensorPrior_.Rwb_ref = refPose.Rwc * sf.Rcb;
+        sensorPrior_.Rcb = sf.Rcb;
+        sensorPrior_.dR = dR;
+    }
+
+    if(sf.wheelEnabled()){
+        double len = 0.0;
+        if(sf.pathLength(tRef, tCur, len)){
+            sensorPrior_.hasWheel = true;
+            sensorPrior_.pwb_ref = refPose.twc + refPose.Rwc * sf.tcb;
+            sensorPrior_.tcb = sf.tcb;
+            sensorPrior_.wheelLength = len;
+        }
+    }
+
+    if(sf.starEnabled()){
+        double psiAbs = 0.0;
+        if(sf.lookupPsi(tCur, psiAbs) && sf.deltaInitialized()){
+            sensorPrior_.hasStar = true;
+            sensorPrior_.Rwg = sf.Rwg;
+            sensorPrior_.starDelta = sf.deltaYaw();
+            sensorPrior_.psiAbs = psiAbs;
+        }
+    }
 }
 
 void IDNav::Tracker::clusterPoints(unordered_map<size_t,typeFrame>& keyframes_){
@@ -355,7 +420,7 @@ void IDNav::Tracker::finishOptimization(){
     refKeyframe->hgp = refKeyframe->hgpInf;
 }
 
-void IDNav::Tracker::checkTrackingSucceed(){
+bool IDNav::Tracker::checkTrackingSucceed(){
 
     // Check inliers ratio
     size_t numPointsAvailable = numHgpAvailable_refKey + numFtAvailable_refKey;
@@ -364,11 +429,11 @@ void IDNav::Tracker::checkTrackingSucceed(){
     inliersRatio_hgp = float(numHgpInliers_refKey)/float(numHgpAvailable_refKey);
     inliersRatio_features = float(numFtInliers_refKey)/float(numFtAvailable_refKey);
     if(inliersRatio < minInliersRatio){
-        throw Tracker::TrackerFail{"Very few inliers"};
+        return false;
     }
 
     if(abs(photoErrorMean) > photoErrorMeanMax){
-        throw Tracker::TrackerFail{"Big photo error mean"};
+        return false;
     }
 
     // Check kinematic prior
@@ -376,6 +441,7 @@ void IDNav::Tracker::checkTrackingSucceed(){
     //if((speed_i-speed_).transpose()*speedCovInv_*(speed_i-speed_)  > 0.352){
     //    throw Tracker::TrackingErrorFail{"Tracking ceres: FAILED",0,0,0,0};
     //}
+    return true;
 }
 
 void IDNav::Tracker::resetOptimization(){

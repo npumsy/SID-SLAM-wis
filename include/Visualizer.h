@@ -3,6 +3,8 @@
 
 #include "Frame.h"
 
+#ifdef USE_PANGOLIN
+
 // This header contains classes for visualization:
 //  - class StatisticVisualizer
 //  - class MapVisualizer
@@ -463,5 +465,15 @@ namespace IDNav{
 
     };
 }
-
+#else
+namespace IDNav {
+    class MapVisualizer;
+    class StatisticVisualizer;
+    class Visualizer {
+    public:
+        SequenceSettings* seqSet{};
+        explicit Visualizer(SequenceSettings* seqSet_): seqSet(seqSet_) {}
+    };
+}
+#endif
 #endif //VISUALIZER_H

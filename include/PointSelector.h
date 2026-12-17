@@ -14,7 +14,9 @@
 //#include "opencv2/features2d.hpp"
 //#include "opencv2/xfeatures2d.hpp"
 using namespace cv;
+#ifdef IDNAV_HAS_XFEATURES2D
 using namespace cv::xfeatures2d;
+#endif
 
 namespace IDNav {
 
@@ -26,6 +28,9 @@ namespace IDNav {
     std::shared_ptr<cv::AKAZEFeaturesV2> akazeEvolution;
 #endif
         bool trackFeaturesSuccesful{true};
+        // Fraction of the reference keyframe's visible features actually tracked in
+        // the last trackFeatures() call (quality signal for the tracker gate).
+        float lastTrackFeaturesRatioRefKey{1.0f};
         dataType featureBias{0.0};
         int numPointsToSelectWithInformation{32};
         int numPointsToExtract{64};
@@ -43,12 +48,12 @@ namespace IDNav {
         // Features
         cv::AKAZEOptionsV2 akazeOptions{};
         unordered_map<typeFrame,vecFt>availableFeaturesClustered{};
-        const dataType maxOpticalFlow{20.0};
-        const dataType minOpticalFlow{10.0};
+        dataType maxOpticalFlow{40.0};
+        dataType minOpticalFlow{10.0};
         dataType akazeTh0{1.0};
         dataType distanceTh0{0.9};
         dataType opticalFlow{maxOpticalFlow};
-        const float succesfulRatioFeaturesTracked{0.5};
+        float succesfulRatioFeaturesTracked{0.08}; // 3 fps large-motion SyLunar
 #endif
 
 
@@ -68,6 +73,7 @@ namespace IDNav {
     public: // Public methods
         void trackFeatures(typeFrame& trackedFrame_, unordered_map<size_t,typeFrame>& keyframes_, typeFrame& refKeyframe_, vec6& speedPrior_);
         void extractKeypoints(vecKeyPt& keypoints_);
+        void ensureDescriptors(typeFrame& trackedFrame_, unordered_map<typeFrame,vecFt>& available, dataType windowSize_);
 
     private: // Private methods
         void tune_akaze_threshold(const int& last_nkp_);
@@ -126,6 +132,10 @@ namespace IDNav {
     public:
 
         explicit PointSelector(shared_ptr<Camera> cam_) : cam(cam_) {
+            if(const char* e = std::getenv("SID_MAX_OPTICAL_FLOW")){ double v = std::atof(e); if(v > 0.0) maxOpticalFlow = v; }
+            if(const char* e = std::getenv("SID_MIN_OPTICAL_FLOW")){ double v = std::atof(e); if(v > 0.0) minOpticalFlow = v; }
+            if(const char* e = std::getenv("SID_TRACK_RATIO")){ double v = std::atof(e); if(v > 0.0) succesfulRatioFeaturesTracked = float(v); }
+            opticalFlow = maxOpticalFlow;
             imageGrid.build(cam->get_w(0),cam->get_h(0));
 #ifdef ACTIVE_FEATURES
             setAkazeEvolution();
@@ -155,12 +165,14 @@ namespace IDNav {
     private:
 
         void extract_features(vecFt& features_ , vecFt& allFeatures_,
-                              const vecKeyPt& keypoints0_, const Mat& grayImg_, const Mat& depthImg_, Mat& maskImg_);
+                              const vecKeyPt& keypoints0_, const Mat& grayImg_, const Mat& depthImg_, Mat& maskImg_,
+                              const Mat* preDescs = nullptr);
         void extract_features_grid_kinect(vecFt& features_, vecFt& allFeatures_,
                                           const vecKeyPt& keypoints0,
                                           const Mat& grayImg_, const Mat& depthImg_, Mat& maskImg_,
                                           const int numFeaturesToExtract_ = 64,
-                                          const float& maxDepthKinect_ = MAX_DEPTH_VALUE);
+                                          const float& maxDepthKinect_ = MAX_DEPTH_VALUE,
+                                          const Mat* preDescs = nullptr);
         void filterFeaturesWithDepth(vecFt& allFeatures_ ,vecKeyPt& keypoints_,
                                      const Mat& maskImg_,
                                      const Mat& depthImg_,
@@ -249,6 +261,7 @@ namespace IDNav {
 
         void setFeaturesNumThreads(const size_t& numThreads_){
             numThreads0 = numThreads_;
+            if(const char* e = std::getenv("SID_CV_THREADS")){ int v = std::atoi(e); if(v > 0) numThreads0 = (size_t)v; }
             cv::setNumThreads(int(numThreads0));
             cout << "[PointSelector]: opencv #threads = " << numThreads0 << endl;
         }

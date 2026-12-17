@@ -1,3 +1,4 @@
+#ifdef USE_PANGOLIN
 #include "../include/Visualizer.h"
 
 
@@ -199,3 +200,5 @@ void IDNav::MapVisualizer::drawPoints(std::vector<IDNav::Point3D>& hgp,std::vect
     }
 }
 
+
+#endif // USE_PANGOLIN

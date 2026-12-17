@@ -2,6 +2,7 @@
 // Created by afontan on 7/6/21.
 //
 #include "../../include/Tracker/CeresTracker.h"
+#include "../../utils/SIDProf.h"
 
 
 void IDNav::CeresTracker::estimatePoseCoarse(vecPt& hgpForTracking_, vecFt& featuresForTracking_,
@@ -26,13 +27,18 @@ void IDNav::CeresTracker::estimatePoseCoarse(vecPt& hgpForTracking_, vecFt& feat
 
     ceres::Solver::Summary poseSummary{};
     ceres::Solve(solverCoarsePoseOptions, &problemPose, &poseSummary);
+    if(SIDProf::enabled()){
+        SIDProf::addGlobal("coarse_iter", double(poseSummary.iterations.size()));
+        SIDProf::addGlobal(poseSummary.termination_type == ceres::CONVERGENCE ? "coarse_conv" : "coarse_other", 1.0);
+    }
     trackedFrame_->pose.copyPoseFrom(pose0);
 
     delete eval_function;
 }
 
 void IDNav::CeresTracker::estimatePose(vecPt& hgpForTracking_, vecFt& featuresForTracking_, typeFrame& trackedFrame_,
-                                       dataType updatePose_ [6]) const{
+                                       dataType updatePose_ [6],
+                                       const TrackerSensorPrior* sensorPrior_) const{
 
     Pose pose0{trackedFrame_->pose};
 
@@ -51,8 +57,53 @@ void IDNav::CeresTracker::estimatePose(vecPt& hgpForTracking_, vecFt& featuresFo
         problemPose.AddResidualBlock(cost_function, new ceres::CauchyLoss(tstudentTh_reproj), updatePose_);
     }
 
+    // Front-end joint tracking: sensor residuals on the current pose (same weights /
+    // Huber deltas as the window BA C2 factors; disabled in mode<=0 since prior is empty).
+    if(sensorPrior_){
+        if(sensorPrior_->hasImu){
+            ImuRotCostFixedRef* f = new ImuRotCostFixedRef();
+            f->Rcw0 = pose0.Rcw;
+            f->tcw0 = pose0.tcw;
+            f->Rwb_ref = sensorPrior_->Rwb_ref;
+            f->Rcb = sensorPrior_->Rcb;
+            f->dR = sensorPrior_->dR;
+            f->sqrtInfo = std::sqrt(sensorPrior_->imuInfo);
+            ceres::CostFunction* cost =
+                new ceres::NumericDiffCostFunction<ImuRotCostFixedRef, ceres::CENTRAL, 3, 6>(f);
+            problemPose.AddResidualBlock(cost, new ceres::HuberLoss(sensorPrior_->imuHuber), updatePose_);
+        }
+        if(sensorPrior_->hasWheel){
+            WheelPathCostFixedRef* f = new WheelPathCostFixedRef();
+            f->Rcw0 = pose0.Rcw;
+            f->tcw0 = pose0.tcw;
+            f->pwb_ref = sensorPrior_->pwb_ref;
+            f->tcb = sensorPrior_->tcb;
+            f->length = sensorPrior_->wheelLength;
+            f->sqrtInfo = std::sqrt(sensorPrior_->wheelInfo);
+            ceres::CostFunction* cost =
+                new ceres::NumericDiffCostFunction<WheelPathCostFixedRef, ceres::CENTRAL, 1, 6>(f);
+            problemPose.AddResidualBlock(cost, new ceres::HuberLoss(sensorPrior_->wheelHuber), updatePose_);
+        }
+        if(sensorPrior_->hasStar){
+            StarYawCost* f = new StarYawCost();
+            f->Rcw0 = pose0.Rcw;
+            f->tcw0 = pose0.tcw;
+            f->Rwg = sensorPrior_->Rwg;
+            f->delta = sensorPrior_->starDelta;
+            f->psiAbs = sensorPrior_->psiAbs;
+            f->sqrtInfo = std::sqrt(sensorPrior_->starInfo);
+            ceres::CostFunction* cost =
+                new ceres::NumericDiffCostFunction<StarYawCost, ceres::CENTRAL, 1, 6>(f);
+            problemPose.AddResidualBlock(cost, new ceres::HuberLoss(sensorPrior_->starHuber), updatePose_);
+        }
+    }
+
     ceres::Solver::Summary poseSummary{};
     ceres::Solve(solverRefinedPoseOptions, &problemPose, &poseSummary);
+    if(SIDProf::enabled()){
+        SIDProf::addGlobal("refine_pose_iter", double(poseSummary.iterations.size()));
+        SIDProf::addGlobal(poseSummary.termination_type == ceres::CONVERGENCE ? "refine_pose_conv" : "refine_pose_other", 1.0);
+    }
     trackedFrame_->pose.copyPoseFrom(pose0);
 
     delete eval_function;
@@ -86,6 +137,10 @@ void IDNav::CeresTracker::estimatePhotoParameters(vecPt& hgpForTracking_, typeFr
 
     ceres::Solver::Summary photoParametersSummary{};
     ceres::Solve(solverPhotoParametersOptions, &problemPhotoParameters, &photoParametersSummary);
+    if(SIDProf::enabled()){
+        SIDProf::addGlobal("photo_iter", double(photoParametersSummary.iterations.size()));
+        SIDProf::addGlobal(photoParametersSummary.termination_type == ceres::CONVERGENCE ? "photo_conv" : "photo_other", 1.0);
+    }
 
     trackedFrame_->set_photo_parameters(photoScalar0,photoBias0);
 

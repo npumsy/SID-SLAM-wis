@@ -3,6 +3,7 @@
 //
 
 #include "../include/SID_SLAM.h"
+#include "../utils/SIDProf.h"
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Thread Functions
 //  - mapVisualizerRun(...)
@@ -97,12 +98,18 @@ void IDNav::SID_SLAM::processImage(Mat& rgbImg_, dataType& grayImgTs_,
 
     if(initializedSystem){
         t1 = std::chrono::high_resolution_clock::now();
-        if(trackingFrontEnd->loadImage(rgbImg_,grayImgTs_,
+        bool loadOk;
+        {
+            SIDProf::Scoped _sp("ld_total");
+            loadOk = trackingFrontEnd->loadImage(rgbImg_,grayImgTs_,
                                        depthImg_, validDepth_,
-                                       trFrame_id_,maskImg_)){
+                                       trFrame_id_,maskImg_);
+        }
+        if(loadOk){
             if(trackingFrontEnd->relocalizationMode){
                 cout <<LIGTH_RED_COUT << "SID-SLAM relocalizing ..." << RESET_COUT <<endl;
             }else{
+                SIDProf::Scoped _sp("trk_total");
                 trackingFrontEnd->trackFrame();
                 if(sysSet.visualization){
                     triggerMapVisualization();
@@ -142,6 +149,7 @@ void IDNav::sidSlamWindowOptimizationRun(IDNav::SID_SLAM* sidSlam_) {
     }
 }
 
+#ifdef USE_PANGOLIN
 void IDNav::mapVisualizerRun(std::shared_ptr<IDNav::MapVisualizer> mapVisualizer_){
 
     // Create Interactive View in window (Pangolin functions)
@@ -301,3 +309,4 @@ void IDNav::statisticVisualizerRun(shared_ptr<IDNav::StatisticVisualizer> statis
     }
 }
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+#endif // USE_PANGOLIN

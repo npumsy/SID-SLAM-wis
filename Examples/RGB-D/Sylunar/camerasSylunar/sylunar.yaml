@@ -1,0 +1,28 @@
+%YAML:1.0
+%SyLunar rectified stereo (left pinhole), sparse epipolar stereo depth via StereoDepth (no dense disparity)
+
+camera0:
+   model: pinhole
+   fx: 969.0
+   fy: 969.0
+   cx: 639.5
+   cy: 479.5
+   w: 1280
+   h: 960
+   stereoBaseline: 0.2548
+   depthConstant: 1.0
+   associationThreshold: 0.51
+   RGB_hz: 3.0
+   depth_hz: 3.0
+
+   maxPhotoDef2: 100.4
+   minPhotoDef2: 0.006
+   ctPhotoDef2: 0.0
+   ccPhotoDef2: 0.0
+   imgPhotoCov: 4.0
+
+   maxGeoDef2: 1.4
+   minGeoDef2: 0.6
+   ctGeoDef2: 0.1
+   ccGeoDef2: 0.1
+   imgGeoCov: 0.2

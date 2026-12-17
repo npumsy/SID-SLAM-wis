@@ -3,10 +3,15 @@
 //
 
 #include "../../include/PointSelector.h"
+#include "../../include/StereoDepth.h"
+#include "../../utils/SIDProf.h"
 #include <limits>
+#include <cmath>
 
 
 bool IDNav::PointSelector::extractPoints(typeFrame& frame_,  unordered_map<size_t,typeFrame>& keyframes_){
+    // Enable sparse stereo depth fallback on this thread for the duration of extraction.
+    StereoDepth::Guard stereoDepthGuard;
     try {
 #ifdef COUT_COMPLETE_PIPELINE
         extractPointsProfiler.begin();
@@ -17,12 +22,14 @@ bool IDNav::PointSelector::extractPoints(typeFrame& frame_,  unordered_map<size_
             frame_->maskImg = Mat(frame_->grayImgDist.rows, frame_->grayImgDist.cols, CV_8UC1, Scalar(10));
 
 #ifdef ACTIVE_FEATURES_TRACKING
-        reuse_observations(frame_, keyframes_, frame_->maskImg);
+        { SIDProf::Scoped _sp("ep_reuse");
+          reuse_observations(frame_, keyframes_, frame_->maskImg); }
 #endif
 #ifdef ACTIVE_FEATURES
         vecFt allFeatures_{}, features_{};
-        extract_features(features_, allFeatures_, frame_->keypoints, frame_->grayImgG[0], frame_->depthImg,
-                         frame_->maskImg);
+        { SIDProf::Scoped _sp("ep_features");
+          extract_features(features_, allFeatures_, frame_->keypoints, frame_->grayImgG[0], frame_->depthImg,
+                         frame_->maskImg, &frame_->descriptorsObject); }
 #endif
 #ifdef ACTIVE_FEATURES_TRACKING
 #ifdef COUT_COMPLETE_PIPELINE
@@ -30,7 +37,8 @@ bool IDNav::PointSelector::extractPoints(typeFrame& frame_,  unordered_map<size_
 #endif
 #endif
 #ifdef ACTIVE_FEATURES
-        frame_->associate_featuresToFrame(features_, allFeatures_, solveOptionsPlaneEstimate, summaryPlaneEstimate);
+        { SIDProf::Scoped _sp("ep_assoc_features");
+          frame_->associate_featuresToFrame(features_, allFeatures_, solveOptionsPlaneEstimate, summaryPlaneEstimate); }
 #endif
 #ifdef ACTIVE_FEATURES_TRACKING
 #ifdef COUT_COMPLETE_PIPELINE
@@ -41,17 +49,20 @@ bool IDNav::PointSelector::extractPoints(typeFrame& frame_,  unordered_map<size_
         // Extract and associate high gradient pixels
         vecPt hgp_{};
 #ifndef DEACTIVATE_HGP
-        extract_hgp(hgp_, frame_->imgGradient, frame_->grayImgDist, frame_->depthImg, frame_->maskImg);
+        { SIDProf::Scoped _sp("ep_hgp");
+          extract_hgp(hgp_, frame_->imgGradient, frame_->grayImgDist, frame_->depthImg, frame_->maskImg); }
 #endif
 #ifdef COUT_COMPLETE_PIPELINE
         hgpAssociationProfiler.begin();
 #endif
-        frame_->associate_hgpToFrame(hgp_, solveOptionsPlaneEstimate, summaryPlaneEstimate);
+        { SIDProf::Scoped _sp("ep_assoc_hgp");
+          frame_->associate_hgpToFrame(hgp_, solveOptionsPlaneEstimate, summaryPlaneEstimate); }
 #ifdef COUT_COMPLETE_PIPELINE
         hgpAssociationProfiler.end();
 #endif
         // Select points with information criteria
-        selectInformativePoints(frame_);
+        { SIDProf::Scoped _sp("ep_select_inf");
+          selectInformativePoints(frame_); }
         trackingInformationBits = 0.0;
 
         // Project all points in world coordinates
@@ -85,10 +96,26 @@ bool IDNav::PointSelector::thereIsDepthKinect(float& depthOutput_,
     static const int kinectSearchPath_size{1};
     static const float incDepth_th{0.1};
 
+    if(uRef_ < 0 || vRef_ < 0 || uRef_ >= depthImg_.cols || vRef_ >= depthImg_.rows)
+        return false;
+
     float depth0 = depthImg_.at<DEPHT_VALUE_TYPE>(vRef_, uRef_);
     if((depth0 > minDepthKinect)&&(depth0 < maxDepthKinect_)){
         depthOutput_ = depth0;
-    }else return false;
+    }else{
+        // Sparse stereo fallback: only active while this thread extracts/tracks features.
+        if(!StereoDepth::active()) return false;
+        double zStereo{0.0};
+        if(!StereoDepth::instance().query(uRef_, vRef_, zStereo) ||
+           !std::isfinite(zStereo) || (zStereo <= minDepthKinect) || (zStereo >= maxDepthKinect_))
+            return false;
+        depth0 = static_cast<float>(zStereo);
+        if(depthImg_.type() == DEPHT_MAT_TYPE){
+            // Write the sparse depth back so the frame/keyframe depthImg keeps it.
+            const_cast<Mat&>(depthImg_).at<DEPHT_VALUE_TYPE>(vRef_, uRef_) = depth0;
+        }
+        depthOutput_ = depth0;
+    }
 
     float depthi{}, incDepth{};
     int upRef{}, vpRef{};
@@ -96,6 +123,7 @@ bool IDNav::PointSelector::thereIsDepthKinect(float& depthOutput_,
         for (int v_patch{-kinectSearchPath_size}; v_patch <= kinectSearchPath_size; ++v_patch) {
             upRef = uRef_ + u_patch;
             vpRef = vRef_ + v_patch;
+            if(upRef < 0 || vpRef < 0 || upRef >= depthImg_.cols || vpRef >= depthImg_.rows) continue;
             //depthi = depthImg_.at<float>(vpRef, upRef);
             depthi = depthImg_.at<DEPHT_VALUE_TYPE>(vpRef, upRef);
             if((depthi > minDepthKinect)&&(depthi < maxDepthKinect_)&&(incDepth > incDepth_th)){

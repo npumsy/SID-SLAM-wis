@@ -79,6 +79,10 @@ namespace IDNav{
         // Emergency settings
         float minInliersRatioEmergency{0.5f*minInliersRatio0};
 
+        // Front-end sensor prior (C1 IMU / C2 +wheel+star); empty in pure-vision mode.
+        TrackerSensorPrior sensorPrior_{};
+        void buildSensorPrior();
+
     public: // Public methods
         explicit Tracker(){
             ceresTracker = std::make_unique<CeresTracker>();
@@ -124,7 +128,7 @@ namespace IDNav{
         void refine_tracking_ceres(dataType parameter_tolerance_ = 1e-2 , int numIt_  = 15);
         void set_config_refineTracking_ceres(const dataType& parameter_tolerance, const int& numIt);
 
-        void checkTrackingSucceed();
+        bool checkTrackingSucceed();
         void finishOptimization();
         void resetOptimization();
 

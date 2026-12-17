@@ -3,6 +3,7 @@
 //
 
 #include "../../include/Tracker/Tracker.h"
+#include "../../utils/SIDProf.h"
 
 void IDNav::Tracker::tracking_ceres(dataType parameter_tolerance_ , int numIt_){
     set_config_tracking_ceres(parameter_tolerance_,numIt_);
@@ -14,6 +15,7 @@ void IDNav::Tracker::tracking_ceres(dataType parameter_tolerance_ , int numIt_){
     for (iPyr = higherPyrLevel; iPyr >= lowerPyrLevel; iPyr -=1 ) {
         trackedFrame->cam->setResolution(iPyr);
         if(selectPointsforTracking(pose0,poseGuess)){
+            SIDProf::Scoped _sp("ceres_coarse_solve");
             ceresTracker->estimatePoseCoarse(hgpForTracking,featuresForTracking,trackedFrame, poseGuess);
         }
     }
@@ -32,13 +34,15 @@ void IDNav::Tracker::refine_tracking_ceres(dataType parameter_tolerance_, int nu
     Pose pose0(trackedFrame->pose);
     dataType updatePose[6] = {0.0,0.0,0.0,0.0,0.0,0.0};
     set_config_refineTracking_ceres(parameter_tolerance_,numIt_);
-    ceresTracker->estimatePose(hgpForTracking,featuresForTracking,trackedFrame,updatePose);
-    ceresTracker->updatePose(trackedFrame, updatePose , pose0);
+    { SIDProf::Scoped _sp("ceres_pose_solve");
+      ceresTracker->estimatePose(hgpForTracking,featuresForTracking,trackedFrame,updatePose,&sensorPrior_);
+      ceresTracker->updatePose(trackedFrame, updatePose , pose0); }
 
     dataType photoScalar{0.0};
     dataType photoBias{0.0};
     set_config_estimatePhotoParameters_ceres(parameter_tolerance_, numIt_);
-    ceresTracker->estimatePhotoParameters(hgpForTracking,trackedFrame,photoScalar,photoBias);
+    { SIDProf::Scoped _sp("ceres_photo_solve");
+      ceresTracker->estimatePhotoParameters(hgpForTracking,trackedFrame,photoScalar,photoBias); }
     trackedFrame->set_photo_parameters(photoScalar,photoBias);
 }
 

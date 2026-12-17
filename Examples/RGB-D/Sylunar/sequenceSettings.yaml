@@ -1,0 +1,11 @@
+%YAML:1.0
+
+sequenceSettings:
+   sequenceName: Sylunar
+   cameraYAML: /home/msy/Documents/SP_SG_Annotation/SID-SLAM/Examples/RGB-D/Sylunar/camerasSylunar/sylunar.yaml
+
+RGBD_TUM_dataset:
+   numRGB: 1
+   numDepth: 1
+   associationsTxt: __none__
+   groundtruthTxt: __none__

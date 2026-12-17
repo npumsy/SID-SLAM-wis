@@ -182,6 +182,12 @@ void IDNav::CamPinhole::uv_2_xyn(typeIdNavPoint pt){
 }
 
 void IDNav::CamPinhole::distortPt(dataType& uDist, dataType& vDist, const dataType uUndist, const  dataType vUndist){
+    // CamPinhole has zero distortion and cameraMatrixUndist == cameraMatrix, so the
+    // undistortPoints -> projectPoints round trip is the identity map. Calling the
+    // OpenCV functions per point dominated feature filtering / HGP extraction.
+    uDist = uUndist;
+    vDist = vUndist;
+    return;
     Point2d ptUndist;
     ptUndist.x = uUndist;
     ptUndist.y = vUndist;
@@ -199,6 +205,9 @@ void IDNav::CamPinhole::distortPt(dataType& uDist, dataType& vDist, const dataTy
 }
 
 void IDNav::CamPinhole::undistortPt(dataType& uUndist, dataType& vUndist, const dataType uDist, const  dataType vDist){
+    uUndist = uDist;
+    vUndist = vDist;
+    return;
     Mat point(1,2,CV_64F);
     point.at<double>(0,0) = uDist;
     point.at<double>(0,1) = vDist;

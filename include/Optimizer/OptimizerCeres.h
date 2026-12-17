@@ -3,13 +3,24 @@
 #define IDNAV_OPTIMIZERCERES_H
 
 
+#include <array>
+#include <iomanip>
+#include <sstream>
+#include <string>
+
 #include "Projection.h"
+#include "../SensorFusion.h"
+#include "../SensorFactors.h"
 
 namespace IDNav {
 
     class OptimizerCeres {
 
     public: // Public members
+
+        bool isOptimizationConverged() const { return optimizationConverged; }
+        // Number of visual projections in the prepared window problem.
+        size_t getNumProjections() const { return numProjections; }
 
         std::string  spaces = "                                                                                              ";
         IDNav::Profiler prepareOptProfiler{"profiler" ,
@@ -84,6 +95,10 @@ namespace IDNav {
         unordered_map<size_t, vec3> twc{};
         unordered_map<size_t, mat3> Rwc{};
 
+        // C2 sensor fusion (IMU / Wheel / Star) constant zero pose blocks for fixed keyframes
+        std::map<size_t, std::array<double, 6>> fixedZeroPoseBlocks{};
+        bool sensorFactorLogged{false};
+
         // Photo Variables
         unordered_map<size_t, dataType> deltaPhotoScalar{};
         unordered_map<size_t, dataType> deltaPhotoExpScalar{};
@@ -144,6 +159,51 @@ namespace IDNav {
         void prepareOptimization(unordered_map<size_t, typeFrame> &keyframesToOptimize_,
                                  const std::string &optimizationMode_);
         void optimize(int numIt_ = 1, double maxTime_ = 1.0);
+        // Diagnostic digest of the raw solve increments (determinism checks).
+        double debugDeltaDigest() const {
+            double h = 0.0;
+            for (const auto& kv : deltaPoses) {
+                const dataType* d = kv.second;
+                if (!d) continue;
+                h += d[0] + 3*d[1] + 7*d[2] + 11e-3*d[3] + 13e-3*d[4] + 17e-3*d[5];
+            }
+            return h;
+        }
+        // Canonical (key-sorted) digest of the optimization input + solve summary.
+        std::string debugProblemDigest() const {
+            std::map<size_t, typeFrame> sorted(keyframesToOptimize.begin(), keyframesToOptimize.end());
+            double ph = 0.0, qh = 0.0;
+            size_t np = 0;
+            for (const auto& kv : sorted) {
+                ph += kv.second->pose.twc(0) + 3*kv.second->pose.twc(1) + 7*kv.second->pose.twc(2)
+                    + 1e-3*(kv.second->pose.Rwc(0,0)+kv.second->pose.Rwc(1,1)+kv.second->pose.Rwc(2,2));
+                for (const auto& pt : kv.second->hgp) {
+                    qh += pt->X[0] + 3*pt->X[1] + 7*pt->X[2]
+                        + 11e-3*pt->lambda[0] + 13e-3*pt->u[0] + 17e-3*pt->v[0];
+                    ++np;
+                }
+                for (const auto& ft : kv.second->features) {
+                    qh += 19e-5*ft->X[0] + 23e-5*ft->X[1] + 29e-5*ft->X[2]
+                        + 31e-7*ft->lambda[0] + 37e-7*ft->u[0] + 41e-7*ft->v[0];
+                    ++np;
+                }
+            }
+            std::ostringstream os;
+            os << std::setprecision(17) << "pose_h=" << ph << " pt_h=" << qh << " np=" << np
+               << " nproj=" << (hgpProjections.size()+ftProjections.size()
+                                +hgpProjections_map.size()+ftProjections_map.size());
+            return os.str();
+        }
+        std::string debugSolveDigest() const {
+            std::ostringstream os;
+            os << std::setprecision(17)
+               << "delta_h=" << debugDeltaDigest()
+               << " cost0=" << (summary_pose ? summary_pose->initial_cost : -1.0)
+               << " cost1=" << (summary_pose ? summary_pose->final_cost : -1.0)
+               << " it=" << (summary_pose ? summary_pose->iterations.size() : 0)
+               << " term=" << (summary_pose ? int(summary_pose->termination_type) : -1);
+            return os.str();
+        }
         void updateVariables();
         void updateGlobalObservations(std::unordered_map< typePt,std::unordered_map<size_t,Point_<dataType>>>& obs_hgp_,
                                       std::unordered_map< typeFt,std::unordered_map<size_t,Point_<dataType>>>& obs_features_);
@@ -175,6 +235,7 @@ namespace IDNav {
         void addProblemOptions();
         void addEvaluationCallback();
         void addResiduals_poseOptimization();
+        void addSensorFactors();
         void addResiduals_depthOptimization();
         void addVariableConstraints();
 

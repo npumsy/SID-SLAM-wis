@@ -10,7 +10,7 @@
 #define GEO_DEPTH_OPTIMIZATION
 //#define SEMANTIC_SEGMENTATION                 // NOT AVAILABLE YET
 //#define ON_ORIENTED_MASK                      // NOT AVAILABLE YET
-#define MAX_DEPTH_VALUE 4.0
+#define MAX_DEPTH_VALUE 100.0
 /////////////////////////////////////////////////////////////////////////////////// Features
 #define ACTIVE_FEATURES
 //#define DEACTIVATE_HGP
@@ -21,7 +21,7 @@
 #define AKAZE_THRESHOLD_MIN 0.00005f
 #define AKAZE_NUM_POINTS 500
     #define ACTIVE_FEATURES_TRACKING
-    #define ACTIVE_LC
+    //#define ACTIVE_LC // disabled: loop closure background worker caused pose-graph disturbances at 3 fps
 #endif
 //////////////////////////////////////////////////////////////////////////////// Debug
 //#define COUT_PIPELINE_TIMING
@@ -67,10 +67,15 @@ namespace IDNav{
 #include <opencv2/calib3d.hpp>
 #include "opencv2/core.hpp"
 #include "opencv2/features2d.hpp"
+#if __has_include(<opencv2/xfeatures2d.hpp>)
 #include "opencv2/xfeatures2d.hpp"
+#define IDNAV_HAS_XFEATURES2D 1
+#endif
 #include "opencv2/highgui.hpp"
 
+#ifdef USE_PANGOLIN
 #include <pangolin/pangolin.h>
+#endif
 
 #include <boost/algorithm/string.hpp>
 

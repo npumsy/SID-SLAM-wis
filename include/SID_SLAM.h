@@ -52,12 +52,14 @@ namespace IDNav{
             seqSet.depth_hz = camera->get_depth_frequence_hz();
             cout << "depthConstant    : " << seqSet.depthConstant   << " (m/unit) "<<endl;
             visualizer.reset(new Visualizer{&seqSet});
+#ifdef USE_PANGOLIN
             visualizer->mapVisualizer->image_w = camera->get_w();
             visualizer->mapVisualizer->image_h = camera->get_h();
             visualizer->mapVisualizer->saveSequence = sysSet.saveSequence;
             visualizer->mapVisualizer->maxInformationLoss =  sysSet.maxInformationLoss;
             visualizer->mapVisualizer->maxKeyframeDistance =  sysSet.maxKeyframeDistance;
             visualizer->mapVisualizer->groundtruth = &groundtruth;
+#endif
 
             trackingFrontEnd = std::make_unique<TrackingFrontEnd>(&keyframes,&seqSet, cameraTracking, cameraWindowOptimization);
 
@@ -199,7 +201,9 @@ namespace IDNav{
             backEnd = std::make_unique<BackEnd>();
             poseGraphOptimizer = std::make_unique<PoseGraphOptimizer>();
 
+#ifdef USE_PANGOLIN
             visualizer->mapVisualizer->trajectory.clear();
+#endif
 
             initializedSystem = false;
             resetSystem = false;
@@ -317,7 +321,7 @@ namespace IDNav{
         /////////////////////////////////////////////////////////////////////////////////////////////////////////////////
         std::mutex mapVisualizationMutex;
         void triggerMapVisualization(bool pangolinVisualization = true){
-
+#ifdef USE_PANGOLIN
             if(pangolinVisualization)
                 const std::lock_guard<std::mutex> lock(mapVisualizationMutex);
 
@@ -402,10 +406,14 @@ namespace IDNav{
             //}
             //Visualization flag
             visualizer->mapVisualizer->newFrameTracked = true;
+#else
+            (void)pangolinVisualization;
+#endif
         }
 
         std::mutex statisticsMutex;
         void triggerStatistics(bool pangolinVisualization = true){
+#ifdef USE_PANGOLIN
             {
                 if(pangolinVisualization)
                     const std::lock_guard<std::mutex> lock(statisticsMutex);
@@ -450,6 +458,9 @@ namespace IDNav{
                 ++iLog;*/
 
             }
+#else
+            (void)pangolinVisualization;
+#endif
         }
 
         void writeTrajectoryTUM(string expId = "", string expType =""){
@@ -530,8 +541,10 @@ namespace IDNav{
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
     // Thread Functions
     void sidSlamWindowOptimizationRun(IDNav::SID_SLAM* sidSlam_);
+#ifdef USE_PANGOLIN
     void mapVisualizerRun(std::shared_ptr<IDNav::MapVisualizer> mapVisualizer_);
     void statisticVisualizerRun(shared_ptr<IDNav::StatisticVisualizer> statisticVisualizer_);
+#endif
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 }

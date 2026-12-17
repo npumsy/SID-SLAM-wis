@@ -18,6 +18,10 @@
 #include <cstring>
 #include <cstdint>
 #include <iostream>
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+#include "../../../../utils/SIDProf.h"
 
 #ifdef AKAZE_USE_CPP11_THREADING
 #include <thread>
@@ -172,19 +176,8 @@ out:
 static inline
 void image_derivatives(const cv::Mat& Lsmooth, cv::Mat& Lx, cv::Mat& Ly)
 {
-#ifdef AKAZE_USE_CPP11_THREADING
-
-  if (getNumThreads() > 1 && (Lsmooth.rows * Lsmooth.cols) > (1 << 15)) {
-    auto task = async(launch::async, image_derivatives_scharrV2, ref(Lsmooth), ref(Lx), 1, 0);
-
-    image_derivatives_scharrV2(Lsmooth, Ly, 0, 1);
-    task.get();
-    return;
-  }
-
-  // Fall back to the serial path if Lsmooth is small or OpenCV parallelization is disabled
-#endif
-
+  // OpenCV's Scharr already parallelizes internally; the per-call std::async
+  // thread spawn here cost more than the second Scharr call.
   image_derivatives_scharrV2(Lsmooth, Lx, 1, 0);
   image_derivatives_scharrV2(Lsmooth, Ly, 0, 1);
 }
@@ -274,7 +267,9 @@ int AKAZEFeaturesV2::Create_Nonlinear_Scale_Space(const Mat& img)
 
 
   // First compute Lsmooth, Hessian, and the kcontrast factor for the base evolution level
-  float kcontrast = Compute_Base_Evolution_Level(*gray);
+  float kcontrast;
+  { SIDProf::Scoped _sp("akaze_base");
+    kcontrast = Compute_Base_Evolution_Level(*gray); }
 
   // Prepare Mats to be used as local workspace
   Mat Lx(evolution_[0].Lt.rows, evolution_[0].Lt.cols, CV_32FC1, lx_.data);
@@ -283,8 +278,10 @@ int AKAZEFeaturesV2::Create_Nonlinear_Scale_Space(const Mat& img)
   Mat Lstep(evolution_[0].Lt.rows, evolution_[0].Lt.cols, CV_32FC1, lstep_.data);
 
   // Now generate the rest of evolution levels
+  SIDProf::Scoped _spLevels("akaze_levels");
   for (size_t i = 1; i < evolution_.size(); i++) {
 
+    { SIDProf::Scoped _sp("akz_lvl_prep");
     if (evolution_[i].octave > evolution_[i - 1].octave) {
       halfsample_imageV2(evolution_[i - 1].Lt, evolution_[i].Lt);
       kcontrast = kcontrast*0.75f;
@@ -298,21 +295,32 @@ int AKAZEFeaturesV2::Create_Nonlinear_Scale_Space(const Mat& img)
     else {
       evolution_[i - 1].Lt.copyTo(evolution_[i].Lt);
     }
+    }
 
-    gaussian_2D_convolutionV2(evolution_[i].Lt, evolution_[i].Lsmooth, 0, 0, 1.0f);
+    { SIDProf::Scoped _sp("akz_lvl_gauss");
+    gaussian_2D_convolutionV2(evolution_[i].Lt, evolution_[i].Lsmooth, 0, 0, 1.0f); }
 
 #ifdef AKAZE_USE_CPP11_THREADING
+    { SIDProf::Scoped _sp("akz_kjoin");
     if (kcontrast_.valid())
       kcontrast *= kcontrast_.get();  /* Join the kcontrast task so Lx and Ly can be reused */
+    }
 #endif
 
     // Compute the Gaussian derivatives Lx and Ly
-    image_derivatives(evolution_[i].Lsmooth, Lx, Ly);
+    { SIDProf::Scoped _sp("akz_lvl_deriv");
+    image_derivatives(evolution_[i].Lsmooth, Lx, Ly); }
 
-    // Compute the Hessian for feature detection
-    Compute_Determinant_Hessian_Response((int)i);
+    // Compute the Hessian for feature detection. The coarsest level is small:
+    // running it synchronously avoids a thread spawn + join at the end.
+    { SIDProf::Scoped _sp("akz_lvl_hess");
+    if (i + 1 == evolution_.size())
+      Compute_Determinant_Hessian_Response_Single((int)i);
+    else
+      Compute_Determinant_Hessian_Response((int)i); }
 
     // Compute the conductivity equation Lflow
+    { SIDProf::Scoped _sp("akz_lvl_diff");
     switch (options_.diffusivity) {
       case KAZE::DIFF_PM_G1:
         pm_g1V2(Lx, Ly, Lflow, kcontrast);
@@ -329,9 +337,10 @@ int AKAZEFeaturesV2::Create_Nonlinear_Scale_Space(const Mat& img)
       default:
         CV_Error(options_.diffusivity, "Diffusivity is not supported");
       break;
-    }
+    } }
 
     // Perform Fast Explicit Diffusion on Lt
+    { SIDProf::Scoped _sp("akz_lvl_fed");
     const int total = Lstep.rows * Lstep.cols;
     float * lt = evolution_[i].Lt.ptr<float>(0);
     float * lstep = Lstep.ptr<float>(0);
@@ -343,15 +352,16 @@ int AKAZEFeaturesV2::Create_Nonlinear_Scale_Space(const Mat& img)
       const float step_size = tsteps[j];
       for (int k = 0; k < total; k++)
         lt[k] += lstep[k] * 0.5f * step_size;
-    }
+    } }
   }
+
 
 #ifdef AKAZE_USE_CPP11_THREADING
 
   if (getNumThreads() > 1) {
-
-    // Wait all background tasks to finish
-    for (size_t i = 0; i < evolution_.size(); i++)
+    SIDProf::Scoped _sp("akz_final_wait");
+    // Wait all background tasks to finish (coarsest level is computed inline)
+    for (size_t i = 0; i + 1 < evolution_.size(); i++)
     {
       tasklist_[0][i].get();
       tasklist_[1][i].get();
@@ -370,8 +380,10 @@ int AKAZEFeaturesV2::Create_Nonlinear_Scale_Space(const Mat& img)
  */
 void AKAZEFeaturesV2::Feature_Detection(std::vector<KeyPoint>& kpts)
 {
-  Find_Scale_Space_Extrema(kpts_aux_);
-  Do_Subpixel_Refinement(kpts_aux_, kpts);
+  { SIDProf::Scoped _sp("akz_extrema");
+  Find_Scale_Space_Extrema(kpts_aux_); }
+  { SIDProf::Scoped _sp("akz_subpix");
+  Do_Subpixel_Refinement(kpts_aux_, kpts); }
 }
 
 /* ************************************************************************* */
@@ -532,7 +544,86 @@ void AKAZEFeaturesV2::Find_Scale_Space_Extrema_Single(std::vector<vector<KeyPoin
   for (size_t i = 0; i < kpts_aux_.size(); i++)
     kpts_aux_[i].clear();
 
-  for (int i = 0; i < (int)evolution_.size(); i++) {
+  // Flat spatial grid per evolution level (cell size = point size). Replaces the
+  // original O(N^2) linear neighbour scans and hash-map lookups.
+  const int nLayers = (int)evolution_.size();
+  struct FlatGrid {
+    float cs = 1.0f;
+    int nx = 1, ny = 1;
+    std::vector<int> head;
+    std::vector<int> next;
+    inline int cellOf(int ix, int iy) const { return iy * nx + ix; }
+    inline void insert(int idx, int ix, int iy) {
+      if (ix < 0) ix = 0; else if (ix >= nx) ix = nx - 1;
+      if (iy < 0) iy = 0; else if (iy >= ny) iy = ny - 1;
+      const int c = cellOf(ix, iy);
+      if ((int)next.size() <= idx) next.resize(idx + 1, -1);
+      next[idx] = head[c];
+      head[c] = idx;
+    }
+    inline void remove(int idx, int ix, int iy) {
+      if (ix < 0) ix = 0; else if (ix >= nx) ix = nx - 1;
+      if (iy < 0) iy = 0; else if (iy >= ny) iy = ny - 1;
+      const int c = cellOf(ix, iy);
+      int *p = &head[c];
+      while (*p != -1) {
+        if (*p == idx) { *p = next[idx]; return; }
+        p = &next[*p];
+      }
+    }
+  };
+  std::vector<FlatGrid> grids(nLayers);
+  std::vector<float> layerSize(nLayers);
+  std::vector<float> layerRatio(nLayers);
+  for (int i = 0; i < nLayers; i++) {
+    layerSize[i] = std::max(1.0f, evolution_[i].esigma * options_.derivative_factor);
+    layerRatio[i] = evolution_[i].octave_ratio;
+    FlatGrid &g = grids[i];
+    g.cs = layerSize[i];
+    const float Wl = evolution_[i].Ldet.cols * evolution_[i].octave_ratio;
+    const float Hl = evolution_[i].Ldet.rows * evolution_[i].octave_ratio;
+    g.nx = (int)std::ceil(Wl / g.cs) + 2;
+    g.ny = (int)std::ceil(Hl / g.cs) + 2;
+    g.head.assign(g.nx * g.ny, -1);
+  }
+  std::vector<int> cand;
+  auto collect = [&](int layer, float cx, float cy, float radius) {
+    cand.clear();
+    FlatGrid &g = grids[layer];
+    int q = (int)std::ceil(radius / g.cs);
+    if (q < 1) q = 1;
+    const int ix0 = (int)std::floor(cx / g.cs);
+    const int iy0 = (int)std::floor(cy / g.cs);
+    const float r2 = radius * radius;
+    const auto &pts = kpts_aux[layer];
+    for (int dy = -q; dy <= q; ++dy) {
+      const int iy = iy0 + dy;
+      if (iy < 0 || iy >= g.ny) continue;
+      for (int dx = -q; dx <= q; ++dx) {
+        const int ix = ix0 + dx;
+        if (ix < 0 || ix >= g.nx) continue;
+        for (int idx = g.head[iy * g.nx + ix]; idx != -1; idx = g.next[idx]) {
+          const KeyPoint &qpt = pts[idx];
+          if (qpt.class_id == -1) continue;
+          const float ddx = cx - qpt.pt.x;
+          const float ddy = cy - qpt.pt.y;
+          if (ddx * ddx + ddy * ddy <= r2) cand.push_back(idx);
+        }
+      }
+    }
+  };
+  auto cellCoord = [&](int layer, float x, float y, int &ix, int &iy) {
+    const FlatGrid &g = grids[layer];
+    ix = (int)std::floor(x / g.cs);
+    iy = (int)std::floor(y / g.cs);
+  };
+  auto minCand = [&]() {
+    int m = cand[0];
+    for (size_t i = 1; i < cand.size(); ++i) if (cand[i] < m) m = cand[i];
+    return m;
+  };
+
+  for (int i = 0; i < nLayers; i++) {
     const TEvolutionV2 &step = evolution_[i];
 
     const float * prev = step.Ldet.ptr<float>(step.border - 1);
@@ -562,25 +653,46 @@ void AKAZEFeaturesV2::Find_Scale_Space_Extrema_Single(std::vector<vector<KeyPoin
                         /* octave */ step.octave,
                         /* class_id */ i);
 
-        int idx = 0;
-
-        // Compare response with the same scale
-        if (find_neighbor_point(point, kpts_aux[i], 0, idx)) {
-          if (point.response > kpts_aux[i][idx].response)
+        // Compare response with the same scale (first neighbor in vector order)
+        collect(i, point.pt.x, point.pt.y, point.size);
+        if (!cand.empty()) {
+          const int idx = minCand();
+          if (point.response > kpts_aux[i][idx].response) {
+            const KeyPoint oldPt = kpts_aux[i][idx];
             kpts_aux[i][idx] = point;  // Replace the old point
-          continue;
-        }
-
-        // Compare response with the lower scale
-        if (i > 0 && find_neighbor_point(point, kpts_aux[i - 1], 0, idx)) {
-          if (point.response > kpts_aux[i - 1][idx].response) {
-            kpts_aux[i - 1][idx].class_id = -1;  // Mark it as deleted
-            kpts_aux[i].push_back(point);  // Insert the new point to the right layer
+            int ox, oy, nx, ny;
+            cellCoord(i, oldPt.pt.x, oldPt.pt.y, ox, oy);
+            cellCoord(i, point.pt.x, point.pt.y, nx, ny);
+            if (ox != nx || oy != ny) {
+              grids[i].remove(idx, ox, oy);
+              grids[i].insert(idx, nx, ny);
+            }
           }
           continue;
         }
 
+        // Compare response with the lower scale
+        if (i > 0) {
+          collect(i - 1, point.pt.x, point.pt.y, point.size);
+          if (!cand.empty()) {
+            const int idx = minCand();
+            if (point.response > kpts_aux[i - 1][idx].response) {
+              kpts_aux[i - 1][idx].class_id = -1;  // Mark it as deleted
+              const int newIdx = (int)kpts_aux[i].size();
+              kpts_aux[i].push_back(point);  // Insert the new point to the right layer
+              int nx, ny;
+              cellCoord(i, point.pt.x, point.pt.y, nx, ny);
+              grids[i].insert(newIdx, nx, ny);
+            }
+            continue;
+          }
+        }
+
+        const int newIdx = (int)kpts_aux[i].size();
         kpts_aux[i].push_back(point);  // A good keypoint candidate is found
+        int nx, ny;
+        cellCoord(i, point.pt.x, point.pt.y, nx, ny);
+        grids[i].insert(newIdx, nx, ny);
       }
       prev = curr;
       curr = next;
@@ -596,16 +708,14 @@ void AKAZEFeaturesV2::Find_Scale_Space_Extrema_Single(std::vector<vector<KeyPoin
       if (pt.class_id == -1) // Skip a deleted point
           continue;
 
-      int idx = 0;
-      while (find_neighbor_point_inv(pt, kpts_aux[i + 1], idx, idx)) {
+      collect(i + 1, pt.pt.x, pt.pt.y, layerSize[i + 1]);
+      for (int idx : cand) {
         if (pt.response > kpts_aux[i + 1][idx].response)
           kpts_aux[i + 1][idx].class_id = -1;
-        ++idx;
       }
     }
   }
 }
-
 
 #ifndef AKAZE_USE_CPP11_THREADING
 
