@@ -89,3 +89,40 @@ make -j2 rgbdSylunar
 - `SID_ONLINE_WO=1` — background window-optimization thread (not deterministic).
 - `SID_WO_ITERS` — BA iteration cap (default 100).
 - `SID_WO_MIN_PROJ` — projections gate before solving (default 500, 0 disables).
+## 2026-12-17 — C1 (IMU-only) FormalCE_03 divergence fix
+
+### Root cause (evidence)
+1. **Startup IMU cleaning bug.** `SensorFusion::loadImu` repaired accel and gyro with one shared bad-mask but only the accel mask was computed; the gyro repair then interpolated across accel-bad samples whose gyro was itself a saturated block (13.5 rad/s at the sequence start). The cleaned gyro showed a fabricated ~1.4 rad/s ramp for ~0.5 s; preintegrated over frame 0-1 this is **0.47 rad** of rotation (GT: 0.0018 rad). The IMU seed carried that kick into the tracker.
+2. **Positive-feedback C-V translation, no translation measurement.** The direct photometric tracker is flat along the optical axis on lunar terrain: with `SID_NO_PREDICT=1` it moves only ~0.03 m/frame (GT 0.45); with the C-V seed it accepts whatever translation the predictor supplies. `v = (last - prev)/dt` has unit feedback gain, so any sparse-frame tracker error is integrated. C2 is immune because wheel path length (seed + tracker prior + BA) is an independent translation measurement; C1 had none.
+3. **Turn degradation.** During 0.2-0.3 rad/frame turns only 0-5 AKAZE matches survive, so the depth-based forward measurement is weakest exactly where the speed changes.
+   Demonstrated with `SID_ORACLE_SPEED=1.4` (fixed-speed seed): the tracker then tracks for 120 frames with ATE 0.56 m / 0 prediction fallbacks, i.e. the visual cost is correct when seeded.
+
+### Fix (C1 only; all new code gated by `!wheelEnabled()` unless noted)
+- `classes/SensorFusion.cpp` — repair accel and gyro with independent masks and from their own good neighbours (startup gyro now ~0.003 rad/s).
+- `classes/FrontEnd/frontEnd.cpp` — C1 translation predictor:
+  - rover nonholonomic model: the visual velocity is the median-EMA forward speed projected on `R_cb*e_x` (no lateral/vertical slip, same assumption as the C2 wheel model);
+  - constant-velocity displacement uses the mid-interval rotation (arc), matching the wheel branch;
+  - speed feedback is bounded by physical longitudinal accel/decel (`SID_C1_ACCEL` 1.5, `SID_C1_DECEL` 1.5 m/s²), so one sparse-frame jump cannot become the velocity;
+  - debug: `SID_PRED_DEBUG` prints PRED/TRK (step, rot, inlier counts, median patch depth, depth residual).
+- `classes/Tracker/Tracker.cpp`, `include/Tracker/CeresTracker.h`, `classes/Tracker/CeresTracker.cpp`, `include/SensorFactors.h` — C1 stereo-depth translation anchor:
+  - matched AKAZE features' current-frame stereo depth (queried under a `StereoDepth::Guard` around `trackFrame`) is both (a) a robust 1-D forward-step correction of the predicted pose before the photometric solve (`DepthCostFixedRef` + IRLS on `z_pred - z_meas`, clamp ±0.6/0.8 m) and (b) a `log(z_pred/z_meas)` Ceres residual (info 1000, Huber 0.1);
+  - a nonholonomic inter-frame residual (`NonholoCostFixedRef`, info 400, Huber 0.1 m) removes the lateral/vertical translation DoF;
+  - tune knobs: `SID_C1_DEPTH_INFO`, `SID_C1_DEPTH_HUBER`, `SID_C1_NO_DCORR`, `SID_C1_NO_DEPTH`, `SID_C1_NO_NONHOLO`, `SID_C1_HGP_DEPTH` (default off), `SID_C1_NH_INFO`.
+- `include/Tracker/Tracker.h`, `classes/FrontEnd/trackingFrontEnd.cpp` — previous accepted pose handoff and diagnostics.
+
+### Ablation (FormalCE_03, 300-frame prefixes unless noted)
+| config | kin. reject | fallback | path len (GT 135) | ATE (full align) |
+|---|---|---|---|---|
+| original | 102 | 102 | 398 | 67.6 |
+| gyro mask fix only | 88 | 88 | 365 | 63.0 |
+| + mid-rotation + nonholo | 6 | 8 | 187 | 20.2 |
+| + accel clamp | 0 | 1 | 79 | 23.9 |
+| + feature depth correction | **2** | 2 | **148** | **4.6** |
+| depth correction w/o gyro fix / hgp depth | 9-31 | - | 170-191 | 21-24 |
+
+### Result (full 2687 frames, mode 1)
+`pose rejected (kinematic)` 1818 -> **24**, `predictionFallbacks` 911 -> **36**, keyframes 858 -> 410, 0 emergency/lost. ATE (120-frame SE3) 371.39 -> **86.54 m**; RPE_T 308.44% -> **37.39%**; RPE_R 2.50 deg; map completeness 0.645 -> **0.943**, RMSE_z 2.461 -> **0.725 m**, RMSE_xy 0.041 m, 24151 matched points / 122 valid sessions. Runtime 120.6 -> 129.0 s (+7%, ~3 ms/frame extra stereo queries + residuals). The final config was verified bitwise identical on two repeated 300-frame runs (no-debug formal path); the full 2687-frame run was executed once.
+
+### Residual limitations
+- RPE_T 37% is above the 20% target: the RMSE is tail-driven by the sharp turns (median 5 m RPE 0.65 m = 13%, p90 3.1 m); around frames 443-449 a 0.3 rad/frame turn costs ~10 m local error while the wheel-based C2 stays at 0.5-1 m. Gating the depth correction / holding the speed during turns was tested and made it worse; a stronger rotation prior and tighter decel clamps also worsened it. A proper fix needs a stronger stereo scale/translation front-end (e.g. PnP over matched features) rather than more predictor tuning.
+- Reproducibility caveat: diagnostics runs with `SID_PRED_DEBUG` (extra I/O) can change the async pipeline timing and thus the trajectory; the no-debug formal path was deterministic in the repeated 300-frame checks.

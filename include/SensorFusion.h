@@ -28,6 +28,10 @@ public:
     bool imuEnabled() const { return mbImu; }
     bool wheelEnabled() const { return mbWheel; }
     bool starEnabled() const { return mbStar; }
+    // C1 (IMU-only) mode. All C1-specific behaviour must be gated by this; mode 2
+    // (delivered C2) and mode<=0 keep the original code paths.
+    bool c1Mode() const { return mMode == 1; }
+    int sensorMode() const { return mMode; }
 
     // Extrinsics T_b_c1 (camera OpenCV -> body FLU): p_b = Rbc * p_c + tbc
     Eigen::Matrix3d Rbc{Eigen::Matrix3d::Identity()};
@@ -84,6 +88,7 @@ private:
     bool mbImu{false};
     bool mbWheel{false};
     bool mbStar{false};
+    int mMode{0};
     double mDeltaYaw{0.0};
     bool mbDeltaInit{false};
 

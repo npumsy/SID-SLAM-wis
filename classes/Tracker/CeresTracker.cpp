@@ -96,6 +96,32 @@ void IDNav::CeresTracker::estimatePose(vecPt& hgpForTracking_, vecFt& featuresFo
                 new ceres::NumericDiffCostFunction<StarYawCost, ceres::CENTRAL, 1, 6>(f);
             problemPose.AddResidualBlock(cost, new ceres::HuberLoss(sensorPrior_->starHuber), updatePose_);
         }
+        if(sensorPrior_->hasNonholo){
+            NonholoCostFixedRef* f = new NonholoCostFixedRef();
+            f->Rcw0 = pose0.Rcw;
+            f->tcw0 = pose0.tcw;
+            f->tcb = sensorPrior_->tcb;
+            f->pwbPrev = sensorPrior_->pwb_prev;
+            f->u = sensorPrior_->uAllowed.normalized();
+            f->sqrtInfo = std::sqrt(sensorPrior_->nonholoInfo);
+            ceres::CostFunction* cost =
+                new ceres::NumericDiffCostFunction<NonholoCostFixedRef, ceres::CENTRAL, 3, 6>(f);
+            problemPose.AddResidualBlock(cost, new ceres::HuberLoss(sensorPrior_->nonholoHuber), updatePose_);
+        }
+        // C1 stereo depth/scale anchor (forward-translation observability).
+        if(sensorPrior_->hasDepth){
+            for(const auto& obs : sensorPrior_->depthObs){
+                DepthCostFixedRef* f = new DepthCostFixedRef();
+                f->Rcw0 = pose0.Rcw;
+                f->tcw0 = pose0.tcw;
+                f->Pw = obs.Pw;
+                f->zMeas = obs.zMeas;
+                f->sqrtInfo = std::sqrt(sensorPrior_->depthInfo);
+                ceres::CostFunction* cost =
+                    new ceres::NumericDiffCostFunction<DepthCostFixedRef, ceres::CENTRAL, 1, 6>(f);
+                problemPose.AddResidualBlock(cost, new ceres::HuberLoss(sensorPrior_->depthHuber), updatePose_);
+            }
+        }
     }
 
     ceres::Solver::Summary poseSummary{};

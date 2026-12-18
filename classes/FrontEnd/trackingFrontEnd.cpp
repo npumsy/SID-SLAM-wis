@@ -2,6 +2,7 @@
 #include "../../include/trackingFrontEnd.h"
 #include "../../utils/SIDProf.h"
 #include "../../include/SensorFusion.h"
+#include "../../include/StereoDepth.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -40,8 +41,50 @@ void IDNav::TrackingFrontEnd::trackFrame(){
                 pointSelector->lastTrackFeaturesRatioRefKey < trackerMinFeatureRatio;
         if (pointSelector->trackFeaturesSuccesful && !trackerWeak) {
             SIDProf::Scoped _sp("trk_ceres");
-            tracker->trackFrame(trackedFrame, keyframesForTracking, refKeyframe_hc,
-                                trackedFrame->pose, speed, speedCovInv);
+            if (SensorFusion::instance().c1Mode()) {
+                // C1 depth anchor queries the current stereo pair for the matched
+                // features inside the tracker's sensor prior (thread-local guard).
+                // Gated to C1 so the mode-2 (delivered C2) path is unchanged.
+                StereoDepth::Guard stereoGuard;
+                if(hasLastTrackedPose_){
+                    tracker->setPrevAcceptedPose(lastTrackedPose_.ts,
+                                                 lastTrackedPose_.twc,
+                                                 lastTrackedPose_.Rwc);
+                }
+                tracker->trackFrame(trackedFrame, keyframesForTracking, refKeyframe_hc,
+                                    trackedFrame->pose, speed, speedCovInv);
+            } else {
+                tracker->trackFrame(trackedFrame, keyframesForTracking, refKeyframe_hc,
+                                    trackedFrame->pose, speed, speedCovInv);
+            }
+            if (std::getenv("SID_PRED_DEBUG") && hasLastTrackedPose_) {
+                const double step = (trackedFrame->pose.twc - lastTrackedPose_.twc).norm();
+                const mat3 dR = lastTrackedPose_.Rwc.transpose() * trackedFrame->pose.Rwc;
+                std::vector<double> zs;
+                for (auto& pt : *tracker->get_hgpForTracking()) {
+                    if (!pt) continue;
+                    zs.push_back(trackedFrame->pose.Rcw.row(2).dot(
+                                     Eigen::Vector3d(pt->X[0], pt->Y[0], pt->Z[0]))
+                                 + trackedFrame->pose.tcw[2]);
+                }
+                std::sort(zs.begin(), zs.end());
+                const double zmed = zs.empty() ? -1.0 : zs[zs.size()/2];
+                std::cout << "[TRK] frameId=" << trackedFrame->frameId
+                          << " ok=" << int(tracker->isTrackingSuccessful())
+                          << " step=" << step
+                          << " rot=" << Eigen::AngleAxisd(dR).angle()
+                          << " hgp=" << tracker->get_numHgpInliers_refKey()
+                          << "/" << tracker->get_numHgpAvailable_refKey()
+                          << " ft=" << tracker->get_numFtInliers_refKey()
+                          << "/" << tracker->get_numFtAvailable_refKey()
+                          << " zmed=" << zmed
+                          << " zmin=" << (zs.empty() ? -1.0 : zs.front())
+                          << " photoErr=" << tracker->photoErrorMean
+                          << " ratio=" << tracker->inliersRatio
+                          << " dres=" << tracker->depthResMedian
+                          << "/" << tracker->depthResCount
+                          << " t=" << trackedFrame->pose.twc.transpose() << std::endl;
+            }
             if (tracker->isTrackingSuccessful() && !validateTrackedPose(predictedPose)) {
                 poseRejected = true;
                 // Fall back to the sensor/constant-velocity predicted pose.

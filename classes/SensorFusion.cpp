@@ -43,6 +43,7 @@ SensorFusion& SensorFusion::instance() {
 
 bool SensorFusion::load(const std::string& datasetDir, const std::string& seq,
                         int mode, double lagImu) {
+    mMode = mode;
     mbImu = mbWheel = mbStar = false;
     mTi.clear(); mGi.clear(); mAi.clear();
     mTw.clear(); mVw.clear(); mCumW.clear();
@@ -192,37 +193,75 @@ bool SensorFusion::loadImu(const std::string& path, double shift) {
     if (rows.size() < 10) return false;
 
     const int N = static_cast<int>(rows.size());
-    std::vector<bool> bad(N, false);
-    for (int i = 0; i < N; ++i) {
-        const double am = rows[i].a.norm();
-        if (am > 50.0 || am > 3.0 || am < 0.5) bad[i] = true;
-    }
-    const std::vector<bool> origBad = bad;
-    int prev = -1;
-    for (int i = 0; i < N; ++i) {
-        if (!bad[i]) { prev = i; continue; }
-        int next = i + 1;
-        while (next < N && bad[next]) ++next;
-        if (prev >= 0 && next < N) {
-            const double u = (rows[i].t - rows[prev].t) /
-                             std::max(1e-9, rows[next].t - rows[prev].t);
-            rows[i].a = (1.0 - u) * rows[prev].a + u * rows[next].a;
-            rows[i].g = (1.0 - u) * rows[prev].g + u * rows[next].g;
-        } else if (prev >= 0) {
-            rows[i].a = rows[prev].a;
-            rows[i].g = rows[prev].g;
-        } else if (next < N) {
-            rows[i].a = rows[next].a;
-            rows[i].g = rows[next].g;
+    // Mode gating: the C1 repair below is only for mode==1. Mode 2 (delivered C2)
+    // and mode 0 keep the previous code path byte-for-byte so the delivered C2
+    // binary behaviour is unchanged.
+    std::vector<bool> origBad;
+    if (mMode == 1) {
+        // Accel and gyro corruption are independent (a block can hold garbage
+        // accel with a plausible gyro and vice versa), so each channel gets its
+        // own bad mask and is repaired only from its own good samples. Mixing the
+        // masks (the old behaviour repaired gyro from accel-good neighbours)
+        // interpolated the gyro across a neighbour that was itself saturated
+        // (13.5 rad/s near the sequence start) and fabricated a ~1.4 rad/s gyro
+        // ramp; over the first frame that is a 0.47 rad rotation error, which
+        // knocks the C1 C-V predictor into a 3x-speed feedback loop.
+        std::vector<bool> badA(N, false), badG(N, false);
+        for (int i = 0; i < N; ++i) {
+            const double am = rows[i].a.norm();
+            if (am > 50.0 || am > 3.0 || am < 0.5) badA[i] = true;
+            if (rows[i].g.norm() > 2.0) badG[i] = true;
         }
-    }
-
-    // Repair gyro saturation/corruption blocks (|g| > 2.0 rad/s) that are not
-    // flagged by the accel-based bad mask. SyLunar IMU CSVs contain ~0.3-1.0 s
-    // blocks (near sequence start/end) where gyro is held at ~5-12 rad/s while
-    // nominal body rates stay below ~0.9 rad/s; the +/-15 median filter cannot
-    // remove a block longer than its window.
-    {
+        origBad = badA;
+        auto repair = [&](const std::vector<bool>& bad, Eigen::Vector3d Raw::*field) {
+            int prevGood = -1;
+            for (int i = 0; i < N; ++i) {
+                if (!bad[i]) { prevGood = i; continue; }
+                int nextGood = i + 1;
+                while (nextGood < N && bad[nextGood]) ++nextGood;
+                if (prevGood >= 0 && nextGood < N) {
+                    const double u = (rows[i].t - rows[prevGood].t) /
+                                     std::max(1e-9, rows[nextGood].t - rows[prevGood].t);
+                    rows[i].*field = (1.0 - u) * rows[prevGood].*field + u * rows[nextGood].*field;
+                } else if (prevGood >= 0) {
+                    rows[i].*field = rows[prevGood].*field;
+                } else if (nextGood < N) {
+                    rows[i].*field = rows[nextGood].*field;
+                } else {
+                    rows[i].*field = Eigen::Vector3d::Zero();
+                }
+            }
+        };
+        repair(badA, &Raw::a);
+        repair(badG, &Raw::g);
+    } else {
+        // Legacy behaviour (C2 / mode<=0) — restored verbatim.
+        std::vector<bool> bad(N, false);
+        for (int i = 0; i < N; ++i) {
+            const double am = rows[i].a.norm();
+            if (am > 50.0 || am > 3.0 || am < 0.5) bad[i] = true;
+        }
+        origBad = bad;
+        int prev = -1;
+        for (int i = 0; i < N; ++i) {
+            if (!bad[i]) { prev = i; continue; }
+            int next = i + 1;
+            while (next < N && bad[next]) ++next;
+            if (prev >= 0 && next < N) {
+                const double u = (rows[i].t - rows[prev].t) /
+                                 std::max(1e-9, rows[next].t - rows[prev].t);
+                rows[i].a = (1.0 - u) * rows[prev].a + u * rows[next].a;
+                rows[i].g = (1.0 - u) * rows[prev].g + u * rows[next].g;
+            } else if (prev >= 0) {
+                rows[i].a = rows[prev].a;
+                rows[i].g = rows[prev].g;
+            } else if (next < N) {
+                rows[i].a = rows[next].a;
+                rows[i].g = rows[next].g;
+            }
+        }
+        // Repair gyro saturation/corruption blocks (|g| > 2.0 rad/s) that are not
+        // flagged by the accel-based bad mask.
         std::vector<bool> gbad(N, false);
         for (int i = 0; i < N; ++i) {
             if (rows[i].g.norm() > 2.0) gbad[i] = true;

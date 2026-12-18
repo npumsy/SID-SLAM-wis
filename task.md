@@ -147,3 +147,20 @@
 - [ ] 14 序列批量运行、评估、绘图、清理（仅 FormalSP_02 完成：ATE/RPE + 地图 + traj_xy.svg）
 - [x] 写 `wi_classic.md # SID-SLAM` 节（已写 FormalSP_02 方法与结果，待 14 序列批量后补全汇总表）
 - [x] 更新 `changelog.md`（2026-12-17）
+- [x] C1 发散修复（2026-12-17）：gyro 清洗掩码 bug + C1 双目深度平移观测 + 非完整约束 + 速度限幅；FormalCE_03 kinematic 1818→24、ATE 371→86.5 m、RPE_T 308→37.4%、completeness 0.645→0.943（§6）
+- [ ] C1 剩余 13 序列批量（修复后）；RPE_T 仍 37%，急转弯窗口为主，后续可换双目 PnP 平移前端
+
+## 6. C1（仅 IMU）FormalCE_03 发散修复（2026-12-17）
+
+- **根因**：
+  1. `SensorFusion::loadImu` 的 gyro 修复沿用了 accel 的 bad 掩码，把起步段被饱和块（~13.5 rad/s）污染的邻样本插值进来，清洗后前 0.5 s 出现 ~1.4 rad/s 的伪 gyro 斜坡；0→1 帧预积分 0.47 rad（GT 0.0018）。C2 因 wheel/star 观测掩盖了该 kick。
+  2. C1 没有平移观测：`SID_NO_PREDICT=1` 时纯视觉跟踪只有 ~0.03 m/帧（GT 0.45）；C-V 预测 `v=(last-prev)/dt` 是单位增益反馈，把每帧跟踪误差积分放大，速度 0.45→1.4 m/帧（3.1 A/B）。
+  3. 转弯（0.2-0.3 rad/帧）时匹配特征降到 0-5 个，恰好是速度变化最大的区间。
+  - 反证：`SID_ORACLE_SPEED=1.4` 固定速度 seed 下跟踪器 120 帧 ATE 0.56 m、0 fallback → 视觉代价本身没问题，问题在平移 seed。
+- **修法**（均限 C1，`!wheelEnabled()`）：
+  - `SensorFusion.cpp`：accel/gyro 独立掩码、各自从本通道好样本插值修复。
+  - `frontEnd.cpp`：C1 视觉平移 = 车体前向速度（`R_cb*e_x` 投影 + 非完整约束）的中值/EMA，速度变化受纵向加速度上限约束；C-V 位移按区间中点旋转积分（与 wheel 分支一致）；保留 `SID_PRED_DEBUG` 诊断输出。
+  - `Tracker`/`CeresTracker`/`SensorFactors.h`：用当前帧稀疏双目深度对**匹配 AKAZE 特征**做 1-D 前向位移 IRLS 校正（求解光度初值前）+ `log(z_pred/z_meas)` 残差；增加相邻帧非完整约束残差（消除横向/垂向平移自由度）。
+- **结果（2687 帧，mode 1）**：kinematic 拒绝 1818→24，fallback 911→36，KF 858→410；ATE 371.4→86.5 m，RPE_T 308%→37.4%，RPE_R 2.50°；地图 completeness 0.645→0.943、RMSE_z 2.461→0.725 m（122/122 valid sessions）；耗时 120.6→129.0 s（+7%）。
+- **遗留**：RPE_T 37% 仍高于 20% 目标，RMSE 由少数急转弯窗口主导（中位 0.65 m=13%，p90 3.1 m）；已验证"转弯期间关掉深度校正/保持速度"、增强旋转先验、收紧减速上限均更差。进一步需把平移观测做成真正的双目 PnP/尺度前端，而非继续调预测器。
+- 当前验证入口：`run_headless.sh ... <out> FormalCE_03 1 -1.1`（默认配置即修复版；诊断开关见 changelog）。

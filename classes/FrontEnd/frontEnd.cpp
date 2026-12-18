@@ -424,6 +424,55 @@ void IDNav::TrackingFrontEnd::recordTrackedPose(const typeFrame& frame_){
         return;
     }
     if(hasLastTrackedPose_){
+        // Robust body-forward speed sample (camera frame -> vehicle forward axis).
+        // Recorded before the frame can be BA-adjusted (the duplicate-ts update above
+        // does not add a sample), so window-BA pose corrections do not create speed
+        // outliers. Only used by the C1 (IMU-only) visual-velocity predictor.
+        SensorFusion& sf = SensorFusion::instance();
+        const dataType dtH = ts - lastTrackedPose_.ts;
+        if(sf.c1Mode() && (dtH > 0.05) && (dtH < 1.0)){
+            const vec3 dCam = lastTrackedPose_.Rwc.transpose()
+                            * (frame_->pose.twc - lastTrackedPose_.twc);
+            const vec3 fwdCam = sf.Rcb * Eigen::Vector3d::UnitX();
+            dataType vMeas = fwdCam.dot(dCam) / dtH;
+            // During fast turns the matched-feature depth/translation evidence
+            // degrades sharply; hold the previous speed instead of ingesting it.
+            static const dataType turnGate = [](){
+                const char* e = std::getenv("SID_C1_TURN_GATE");
+                const double v = e ? std::atof(e) : 0.0;
+                return (v > 0.0) ? dataType(v) : dataType(0.0);
+            }();
+            const mat3 dRStep = lastTrackedPose_.Rwc.transpose() * frame_->pose.Rwc;
+            const bool fastTurn = (turnGate > 0.0) &&
+                                  (Eigen::AngleAxisd(dRStep).angle() > turnGate);
+            static const dataType maxAccel = [](){
+                const char* e = std::getenv("SID_C1_ACCEL");
+                const double v = e ? std::atof(e) : 1.5;   // rover longitudinal accel bound
+                return (v > 0.0) ? dataType(v) : dataType(1.5);
+            }();
+            // Braking is bounded too: the rover cannot shed 1 m/s in one 0.33 s
+            // frame. Sparse-feature frames during sharp turns report ~0 step and
+            // would otherwise collapse the speed (then the position stalls).
+            static const dataType maxDecel = [](){
+                const char* e = std::getenv("SID_C1_DECEL");
+                const double v = e ? std::atof(e) : 1.5;   // default: symmetric with accel
+                return (v > 0.0) ? dataType(v) : dataType(1.5);
+            }();
+            if(!hasVisualSpeedEma_){
+                visualSpeedEma_ = vMeas;
+                hasVisualSpeedEma_ = true;
+            }else if(!fastTurn){
+                // Unit-gain C-V (needed to bootstrap the stationary -> 1.4 m/s ramp)
+                // but speed may only change within the rover's acceleration bounds.
+                // Sparse-frame tracker outliers (0.5-0.8 m steps at dt=1/3 s) are
+                // physically impossible speed changes and are clamped out.
+                const dataType innov = vMeas - visualSpeedEma_;
+                const dataType innovClamped = (innov > 0.0)
+                    ? std::min(innov, maxAccel * dtH)
+                    : std::max(innov, -maxDecel * dtH);
+                visualSpeedEma_ += innovClamped;
+            }
+        }
         prevTrackedPose_ = lastTrackedPose_;
         hasPrevTrackedPose_ = true;
     }
@@ -444,6 +493,17 @@ void IDNav::TrackingFrontEnd::updateStoredPose(const typeFrame& frame_){
         prevTrackedPose_.twc = frame_->pose.twc;
         prevTrackedPose_.Rwc = frame_->pose.Rwc;
     }
+}
+
+IDNav::dataType IDNav::TrackingFrontEnd::visualForwardSpeed(){
+    // Diagnostic only: fixed-speed oracle seed (SID_ORACLE_SPEED, m/s). Used to
+    // check whether the visual tracker's cost agrees with a correct-sized step.
+    static const double oracle = [](){
+        const char* e = std::getenv("SID_ORACLE_SPEED");
+        return e ? std::atof(e) : 0.0;
+    }();
+    if(oracle > 0.0) return dataType(oracle);
+    return hasVisualSpeedEma_ ? visualSpeedEma_ : 0.0;
 }
 
 void IDNav::TrackingFrontEnd::predictTrackedPose(){
@@ -467,6 +527,23 @@ void IDNav::TrackingFrontEnd::predictTrackedPose(){
     // T_wc_new = T_wc_prev * (camera-body extrinsics + sensor delta); full model
     // matches the C2 window factors in OptimizerCeres.
     SensorFusion& sf = SensorFusion::instance();
+    // Rover nonholonomic motion model (same assumption as the C2 wheel branch,
+    // which pushes the body along its x axis): the visual constant-velocity
+    // translation may only have a component along the vehicle's forward axis, so
+    // the camera-frame velocity is projected onto R_cb * e_x. Without this, the
+    // weakly-observable lateral direction (textureless far terrain) accumulates a
+    // self-reinforcing lateral velocity: each step the predictor seeds a lateral
+    // offset, the photometric tracker confirms it, and the next velocity estimate
+    // grows it (C1 divergence: 0.45 m/frame forward -> 1.4 m/frame sideways).
+    const vec3 forwardCam = sf.Rcb * Eigen::Vector3d::UnitX();
+    // Mid-interval rotation for the constant-velocity displacement, matching the
+    // wheel branch's arc integration (otherwise a turn is integrated as a straight
+    // chord along the pre-turn heading).
+    auto midRotation = [](const mat3& R0, const mat3& R1) -> mat3 {
+        const mat3 Rrel = R0.transpose() * R1;
+        Eigen::AngleAxisd aa(Rrel);
+        return Eigen::AngleAxisd(0.5 * aa.angle(), aa.axis()).toRotationMatrix();
+    };
     if (sf.imuEnabled() && dtCur > 0.0 && dtCur < 3.0 && !std::getenv("SID_PRED_VISUAL")) {
         Eigen::Matrix3d dR;
         if (sf.imuRotationDelta(t0, t1, dR)) {
@@ -505,9 +582,18 @@ void IDNav::TrackingFrontEnd::predictTrackedPose(){
                 // fall back to visual constant-velocity translation.
                 const dataType dtHist = lastTrackedPose_.ts - prevTrackedPose_.ts;
                 if ((dtHist > 0.05) && (dtHist < 1.0)) {
-                    const vec3 vBody = prevTrackedPose_.Rwc.transpose()
-                                     * (lastTrackedPose_.twc - prevTrackedPose_.twc) / dtHist;
-                    twcPred = base_t + base_R * vBody * dtCur;
+                    if (sf.c1Mode()) {
+                        // C1: robust body-forward speed; the rover cannot move
+                        // sideways, so only the along-track speed is used, and the
+                        // displacement follows the mid-interval (arc) rotation.
+                        const vec3 vBody = forwardCam * visualForwardSpeed();
+                        twcPred = base_t + base_R * midRotation(base_R, RwcPred) * vBody * dtCur;
+                    } else {
+                        // Original behaviour (C2 wheel-gap fallback), kept verbatim.
+                        const vec3 vBody = prevTrackedPose_.Rwc.transpose()
+                                         * (lastTrackedPose_.twc - prevTrackedPose_.twc) / dtHist;
+                        twcPred = base_t + base_R * vBody * dtCur;
+                    }
                 }
                 predicted = true;
             } else {
@@ -523,15 +609,39 @@ void IDNav::TrackingFrontEnd::predictTrackedPose(){
         if((dtHist > 0.05)&&(dtHist < 1.0)&&(dtCur > 0.05)&&(dtCur < 1.0)){
             // Camera-frame invariant constant-velocity deltas (robust to keyframe
             // world-frame adjustments from window BA).
-            const vec3 vBody = prevTrackedPose_.Rwc.transpose()
-                             * (lastTrackedPose_.twc - prevTrackedPose_.twc) / dtHist;
-            const mat3 dRBody = prevTrackedPose_.Rwc.transpose() * lastTrackedPose_.Rwc;
-            const dataType scale = dtCur/dtHist;
-            Eigen::AngleAxisd aa(dRBody);
-            const mat3 Rstep = Eigen::AngleAxisd(aa.angle()*scale, aa.axis()).toRotationMatrix();
-            RwcPred = base_R * Rstep;
-            twcPred = base_t + base_R * vBody * dtCur;
+            if (sf.c1Mode()) {
+                // C1: robust along-track speed along the vehicle forward axis and
+                // mid-interval (arc) translation.
+                const vec3 vBody = forwardCam * visualForwardSpeed();
+                const mat3 dRBody = prevTrackedPose_.Rwc.transpose() * lastTrackedPose_.Rwc;
+                const dataType scale = dtCur/dtHist;
+                Eigen::AngleAxisd aa(dRBody);
+                const mat3 Rstep = Eigen::AngleAxisd(aa.angle()*scale, aa.axis()).toRotationMatrix();
+                RwcPred = base_R * Rstep;
+                twcPred = base_t + base_R * midRotation(base_R, RwcPred) * vBody * dtCur;
+            } else {
+                // Original behaviour (mode 0 / C2 no-IMU-interval path), verbatim.
+                const vec3 vBody = prevTrackedPose_.Rwc.transpose()
+                                 * (lastTrackedPose_.twc - prevTrackedPose_.twc) / dtHist;
+                const mat3 dRBody = prevTrackedPose_.Rwc.transpose() * lastTrackedPose_.Rwc;
+                const dataType scale = dtCur/dtHist;
+                Eigen::AngleAxisd aa(dRBody);
+                const mat3 Rstep = Eigen::AngleAxisd(aa.angle()*scale, aa.axis()).toRotationMatrix();
+                RwcPred = base_R * Rstep;
+                twcPred = base_t + base_R * vBody * dtCur;
+            }
         }
+    }
+    static const bool predDebug = std::getenv("SID_PRED_DEBUG") != nullptr;
+    if (predDebug) {
+        const mat3 dRrel = base_R.transpose() * RwcPred;
+        const double predStep = (twcPred - base_t).norm();
+        const double predRot = Eigen::AngleAxisd(dRrel).angle();
+        std::cout << "[PRED] ts=" << tsCur << " frameId=" << trackedFrame->frameId
+                  << " predicted=" << int(predicted)
+                  << " predStep=" << predStep << " predRot=" << predRot
+                  << " base=" << base_t.transpose()
+                  << " pred=" << twcPred.transpose() << std::endl;
     }
     trackedFrame->pose.set_T_wc(twcPred, RwcPred);
     trackedFrame->pose.ts = tsCur;

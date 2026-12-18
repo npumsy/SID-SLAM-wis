@@ -174,6 +174,50 @@ struct WheelPathCostFixedRef {
     }
 };
 
+// C1 stereo depth/scale anchor: the keyframe 3D point transformed into the
+// current camera must have the depth independently measured by the current
+// stereo pair. r = sqrt(depthInfo) * log(z_pred / z_meas). Unitless (relative),
+// matching the ~constant relative error of sparse stereo depth.
+struct DepthCostFixedRef {
+    Eigen::Matrix3d Rcw0;
+    Eigen::Vector3d tcw0;
+    Eigen::Vector3d Pw;
+    double zMeas{0.0};
+    double sqrtInfo{0.0};
+    bool operator()(const double* d, double* r) const {
+        const PoseUpdate p = applyDeltaPose(Rcw0, tcw0, d);
+        const double zc = (p.Rcw * Pw + p.tcw).z();
+        if (zc < 0.1 || zMeas < 0.1) {
+            r[0] = sqrtInfo * 3.0;
+            return true;
+        }
+        r[0] = sqrtInfo * std::log(zc / zMeas);
+        return true;
+    }
+};
+
+// C1 rover nonholonomic residual: the body displacement since the previous frame
+// must lie along the vehicle forward axis u (world, from the mid-rotation).
+// r = sqrt(info) * (d - u (u^T d)).
+struct NonholoCostFixedRef {
+    Eigen::Matrix3d Rcw0;
+    Eigen::Vector3d tcw0;
+    Eigen::Vector3d tcb;
+    Eigen::Vector3d pwbPrev;
+    Eigen::Vector3d u;
+    double sqrtInfo{0.0};
+    bool operator()(const double* d, double* r) const {
+        const PoseUpdate p = applyDeltaPose(Rcw0, tcw0, d);
+        const Eigen::Vector3d pwb = p.twc + p.Rwc * tcb;
+        const Eigen::Vector3d dd = pwb - pwbPrev;
+        const Eigen::Vector3d perp = dd - u * u.dot(dd);
+        r[0] = sqrtInfo * perp.x();
+        r[1] = sqrtInfo * perp.y();
+        r[2] = sqrtInfo * perp.z();
+        return true;
+    }
+};
+
 } // namespace IDNav
 
 #endif // IDNAV_SENSORFACTORS_H

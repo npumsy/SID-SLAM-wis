@@ -5,7 +5,9 @@
 #include "../../include/Tracker/Tracker.h"
 #include "../../utils/informationFunctions.h"
 #include "../../include/SensorFusion.h"
+#include "../../include/PointSelector.h"
 #include "../../utils/SIDProf.h"
+#include <cmath>
 
 void IDNav::Tracker::trackFrame(typeFrame& trackedFrame_, unordered_map<size_t,typeFrame>& keyframes_, typeFrame& refKeyframe_,
                             const Pose& pose0_ , const vec6& speed_, const mat6& speedCovInv_){
@@ -118,6 +120,20 @@ void IDNav::Tracker::buildSensorPrior(){
     sensorPrior_ = TrackerSensorPrior();
     SensorFusion& sf = SensorFusion::instance();
     if(!sf.imuEnabled()) return;
+    // Front-end rotation-prior strength (env override for C1 tuning). The window BA
+    // keeps imuInfo=200; the per-frame tracker benefits from a tighter rotation
+    // prior because distant terrain makes rotation and forward translation nearly
+    // ambiguous in the photometric cost.
+    if(sf.c1Mode()){
+        if(const char* e = std::getenv("SID_TRK_IMU_INFO")){
+            const double v = std::atof(e);
+            if(v > 0.0) sensorPrior_.imuInfo = v;
+        }
+        if(const char* e = std::getenv("SID_TRK_IMU_HUBER")){
+            const double v = std::atof(e);
+            if(v > 0.0) sensorPrior_.imuHuber = v;
+        }
+    }
     if(!trackedFrame || !refKeyframe) return;
     const double tRef = refKeyframe->grayImgTs;
     const double tCur = trackedFrame->grayImgTs;
@@ -152,6 +168,132 @@ void IDNav::Tracker::buildSensorPrior(){
             sensorPrior_.starDelta = sf.deltaYaw();
             sensorPrior_.psiAbs = psiAbs;
         }
+    }
+
+    // C1 translation anchor: current-frame stereo depth of every matched keyframe
+    // feature. The direct photometric term has a flat basin along the optical axis
+    // (far/low-texture terrain), so the tracker accepts whatever along-track step
+    // the predictor seeds; this residual measures the depth of the same physical
+    // point with the *current* stereo pair and therefore observes forward motion
+    // directly. Active only when no wheel path length is available (C1).
+    if(sf.c1Mode()){
+        if(const char* e = std::getenv("SID_C1_DEPTH_INFO")){
+            const double v = std::atof(e); if(v > 0.0) sensorPrior_.depthInfo = v;
+        }
+        if(const char* e = std::getenv("SID_C1_DEPTH_HUBER")){
+            const double v = std::atof(e); if(v > 0.0) sensorPrior_.depthHuber = v;
+        }
+        if(!std::getenv("SID_C1_NO_DEPTH")){
+            auto addDepthObs = [&](double x, double y, double zc, double u, double v){
+                float z = 0.f;
+                const int iu = int(std::lround(u));
+                const int iv = int(std::lround(v));
+                if(!PointSelector::thereIsDepthKinect(z, iu, iv, trackedFrame->depthImg,
+                                                      float(MAX_DEPTH_VALUE))) return;
+                if(!(z > 0.3f)) return;
+                TrackerSensorPrior::DepthObs obs;
+                obs.Pw = Eigen::Vector3d(x, y, zc);
+                obs.zMeas = double(z);
+                sensorPrior_.depthObs.push_back(obs);
+            };
+            // Photometric patches: their u,v were projected with the predicted pose
+            // by clusterPoints(); the same physical point re-measured by the current
+            // stereo pair gives a dense along-track constraint.
+            // Default: matched AKAZE features only. HGP patch depth (re-projected pixel,
+// less reliable correspondence during turns) is opt-in via SID_C1_HGP_DEPTH=1.
+            const bool useHgpDepth = (std::getenv("SID_C1_HGP_DEPTH") &&
+                                      std::atoi(std::getenv("SID_C1_HGP_DEPTH")) == 1);
+            if(useHgpDepth){
+                for(auto& kv : clustered_hgpForTracking){
+                    for(auto& pt : kv.second){
+                        if(!pt) continue;
+                        addDepthObs(pt->X[0], pt->Y[0], pt->Z[0], pt->u[0], pt->v[0]);
+                    }
+                }
+            }
+            // Matched AKAZE features (bearing-rich, fewer but less depth-noisy).
+            for(auto& kv : clustered_featuresForTracking){
+                for(auto& ft : kv.second){
+                    if(!ft || !ft->matchedKeypt) continue;
+                    addDepthObs(ft->X[0], ft->Y[0], ft->Z[0],
+                                ft->matchedKeypt->pt.x, ft->matchedKeypt->pt.y);
+                }
+            }
+            sensorPrior_.hasDepth = !sensorPrior_.depthObs.empty();
+        }
+    }
+    // C1 rover nonholonomic inter-frame residual (no lateral/vertical slip).
+    if(sf.c1Mode() && hasPrevPose_ && std::getenv("SID_C1_NO_NONHOLO") == nullptr){
+        if(const char* e = std::getenv("SID_C1_NH_INFO")){
+            const double v = std::atof(e); if(v > 0.0) sensorPrior_.nonholoInfo = v;
+        }
+        if(const char* e = std::getenv("SID_C1_NH_HUBER")){
+            const double v = std::atof(e); if(v > 0.0) sensorPrior_.nonholoHuber = v;
+        }
+        const Eigen::Matrix3d RwbPrev = prevPoseRwc_ * sf.Rcb;
+        const Eigen::Matrix3d RwbPred = trackedFrame->pose.Rwc * sf.Rcb;
+        const Eigen::Matrix3d Rrel = RwbPrev.transpose() * RwbPred;
+        Eigen::AngleAxisd aa(Rrel);
+        const Eigen::Matrix3d dRmid =
+            Eigen::AngleAxisd(0.5 * aa.angle(), aa.axis()).toRotationMatrix();
+        sensorPrior_.hasNonholo = true;
+        sensorPrior_.pwb_prev = prevPoseTwc_ + prevPoseRwc_ * sf.tcb;
+        sensorPrior_.uAllowed = RwbPrev * dRmid * Eigen::Vector3d::UnitX();
+    }
+    // C1: correct the predicted pose with a robust 1-D forward step measured by the
+    // stereo depths (before the photometric solve uses it as its initial guess).
+    // The direct photometric cost has a flat along-track basin, so the tracker
+    // cannot pull itself out of a bad seed; the stereo depth of the same physical
+    // points is an independent, well-conditioned forward-motion measurement.
+    static const double turnGate = [](){
+        const char* e = std::getenv("SID_C1_TURN_GATE");
+        const double v = e ? std::atof(e) : 0.0;   // rad/frame; 0 disables the gate
+        return (v >= 0.0) ? v : 0.0;
+    }();
+    const double intervalRot = [&](){
+        const Eigen::Matrix3d Rrel = (prevPoseRwc_ * sf.Rcb).transpose()
+                                   * (trackedFrame->pose.Rwc * sf.Rcb);
+        return Eigen::AngleAxisd(Rrel).angle();
+    }();
+    if(sf.c1Mode() && sensorPrior_.hasNonholo && sensorPrior_.hasDepth
+       && !std::getenv("SID_C1_NO_DCORR")
+       && !(turnGate > 0.0 && intervalRot > turnGate)){
+        const Eigen::Matrix3d Rcw = trackedFrame->pose.Rcw;
+        const Eigen::Vector3d tcw = trackedFrame->pose.tcw;
+        const Eigen::Vector3d u = sensorPrior_.uAllowed.normalized();
+        const double cu = (Rcw * u).z();
+        double s = 0.0;
+        if(std::fabs(cu) > 1e-3){
+            for(int it = 0; it < 4; ++it){
+                double num = 0.0, den = 0.0;
+                for(const auto& o : sensorPrior_.depthObs){
+                    const double z0 = (Rcw * o.Pw + tcw).z();
+                    const double d0 = z0 - o.zMeas;
+                    const double r = d0 - cu * s;
+                    const double delta = 0.15 * std::max(o.zMeas, 0.5);
+                    const double w = (std::fabs(r) <= delta) ? 1.0 : delta / std::fabs(r);
+                    num += w * cu * d0;
+                    den += w * cu * cu;
+                }
+                if(den < 1e-6) break;
+                s = num / den;
+            }
+        }
+        s = std::max(-0.6, std::min(0.8, s));
+        if(std::isfinite(s) && std::fabs(s) > 1e-4){
+            Pose p = trackedFrame->pose;
+            p.set_T_wc(p.twc + u * s, p.Rwc);
+            trackedFrame->pose.copyPoseFrom(p);
+            if(std::getenv("SID_PRED_DEBUG")){
+                std::cerr << "[SENSOR] depthCorr s=" << s << std::endl;
+            }
+        }
+    }
+    if(std::getenv("SID_PRED_DEBUG")){
+        std::cerr << "[SENSOR] depthObs=" << sensorPrior_.depthObs.size()
+                  << " nh=" << int(sensorPrior_.hasNonholo)
+                  << " (wheel=" << int(sensorPrior_.hasWheel)
+                  << " imu=" << int(sensorPrior_.hasImu) << ")" << std::endl;
     }
 }
 
@@ -400,6 +542,22 @@ void IDNav::Tracker::eraseOutliers() {
 }
 
 void IDNav::Tracker::finishOptimization(){
+    // C1 depth-anchor diagnostics at the final pose.
+    depthResMedian = 0.0;
+    depthResCount = 0;
+    if(sensorPrior_.hasDepth && trackedFrame){
+        std::vector<double> rs;
+        rs.reserve(sensorPrior_.depthObs.size());
+        for(const auto& o : sensorPrior_.depthObs){
+            const Eigen::Vector3d pc = trackedFrame->pose.Rcw * o.Pw + trackedFrame->pose.tcw;
+            if(pc.z() > 0.1 && o.zMeas > 0.1) rs.push_back(std::log(pc.z() / o.zMeas));
+        }
+        depthResCount = int(rs.size());
+        if(!rs.empty()){
+            std::nth_element(rs.begin(), rs.begin() + rs.size()/2, rs.end());
+            depthResMedian = rs[rs.size()/2];
+        }
+    }
     trackedFrame->set_photo_parameters(0.0,0.0);
     speedPrior = vec6::Zero();
     covInvPrior = mat6::Zero();

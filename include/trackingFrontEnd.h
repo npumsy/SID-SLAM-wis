@@ -3,6 +3,7 @@
 #define TRACKINGFRONTEND_H
 
 #include <atomic>
+#include <deque>
 #include <map>
 #include <ostream>
 #include <string>
@@ -194,6 +195,13 @@ namespace IDNav {
         TrackedPoseSnapshot prevTrackedPose_{};
         bool hasLastTrackedPose_{false};
         bool hasPrevTrackedPose_{false};
+        // Robust body-forward speed estimate (m/s) for the C1 constant-velocity
+        // predictor: EMA of the accepted frame steps with a per-frame innovation
+        // clamp. The unit-gain "v = last step" feedback integrates every sparse-frame
+        // tracker error; the C2 wheel/star measurements break that loop, C1 has none.
+        dataType visualSpeedEma_{0};
+        bool hasVisualSpeedEma_{false};
+        dataType visualForwardSpeed();
 
     public: // Public methods
 

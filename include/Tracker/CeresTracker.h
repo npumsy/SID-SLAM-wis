@@ -23,6 +23,25 @@ namespace IDNav{
         double imuInfo{200.0}, imuHuber{0.15};
         double wheelInfo{100.0}, wheelHuber{0.5};
         double starInfo{800.0}, starHuber{0.25};
+        // C1 translation anchor: stereo depth of the matched keypoints in the
+        // current frame. The keyframe point's predicted depth must match the
+        // independently measured stereo depth of the same physical point, which
+        // observes the along-track motion the direct photometric term cannot.
+        struct DepthObs {
+            Eigen::Vector3d Pw;
+            double zMeas{0.0};
+        };
+        bool hasDepth{false};
+        std::vector<DepthObs> depthObs;
+        double depthInfo{1000.0}, depthHuber{0.1};
+        // C1 rover nonholonomic residual relative to the previous accepted frame:
+        // the inter-frame displacement may only lie along the (mid-rotation)
+        // vehicle forward axis. Removes the lateral/vertical translation DoF that
+        // otherwise absorbs any along-track error.
+        bool hasNonholo{false};
+        Eigen::Vector3d pwb_prev{Eigen::Vector3d::Zero()};
+        Eigen::Vector3d uAllowed{Eigen::Vector3d::UnitX()};
+        double nonholoInfo{400.0}, nonholoHuber{0.1};
     };
 
     class CeresTracker {

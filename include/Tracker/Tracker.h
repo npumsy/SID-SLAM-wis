@@ -83,6 +83,13 @@ namespace IDNav{
         TrackerSensorPrior sensorPrior_{};
         void buildSensorPrior();
 
+        // Previous accepted frame pose (set by the front end) for the C1
+        // nonholonomic inter-frame residual.
+        bool hasPrevPose_{false};
+        dataType prevPoseTs_{0};
+        vec3 prevPoseTwc_{vec3::Zero()};
+        mat3 prevPoseRwc_{mat3::Identity()};
+
     public: // Public methods
         explicit Tracker(){
             ceresTracker = std::make_unique<CeresTracker>();
@@ -149,6 +156,20 @@ namespace IDNav{
 
         dataType get_onlinePhotoCorr() const {return onlinePhotoCorr;};
         dataType get_onlineReprojCorr() const {return onlineReprojCorr;};
+
+        void setPrevAcceptedPose(const dataType& ts, const vec3& twc, const mat3& Rwc){
+            prevPoseTs_ = ts; prevPoseTwc_ = twc; prevPoseRwc_ = Rwc; hasPrevPose_ = true;
+        }
+
+        // Diagnostics: median log-depth residual of the C1 depth anchor at the
+        // final tracked pose (0 = depth-consistent; +log scale = under-moved).
+        double depthResMedian{0.0};
+        int depthResCount{0};
+
+        size_t get_numHgpInliers_refKey() const {return numHgpInliers_refKey;}
+        size_t get_numFtInliers_refKey() const {return numFtInliers_refKey;}
+        size_t get_numHgpAvailable_refKey() const {return numHgpAvailable_refKey;}
+        size_t get_numFtAvailable_refKey() const {return numFtAvailable_refKey;}
 
         void setEmergencySettings(){
             emergencySettings = true;
